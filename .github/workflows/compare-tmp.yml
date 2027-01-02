@@ -12,8 +12,8 @@ jobs:
       - name: Compare
         shell: pwsh
         run: |
-          $env:LUMA_BENCH = '1'; $env:LUMA_PREVIEW = '1'
-          cargo test --release --locked --bin Fynvi check::window_render -- --exact --nocapture 2>&1 | Tee-Object -Variable out | Out-Null
+          $env:LUMA_BENCH = '1'
+          cargo test --release --locked --bin Fynvi -- probe_tmp check::window_render --exact native::probe_tmp --nocapture 2>&1 | Tee-Object -Variable out | Out-Null
           $code = $LASTEXITCODE
           $lines = $out | ForEach-Object { "$_" } | Where-Object { $_ -match 'notice|panicked|error|assert|render microseconds' } | ForEach-Object { $_ -replace '::notice::', '' }
           $lines = @("exit $code") + @($lines)

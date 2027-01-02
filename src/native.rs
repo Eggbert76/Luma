@@ -679,3 +679,95 @@ impl NativeRenderer {
         ok && end
     }
 }
+
+#[test]
+fn probe_tmp() {
+    unsafe {
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let d = Brush(CreateCompatibleDC(null_mut()));
+        for (text, size, bold) in [
+            ("Meridian Signal 7", 17, true),
+            ("Meridian Signal 7", 17, false),
+            ("2007    ·    Series", 15, false),
+            ("Favourites", 16, false),
+            ("Test series", 47, true),
+            (
+                "When the tide uncovers a long-lost research station, two sisters return.",
+                16,
+                false,
+            ),
+            ("Play S01 E02", 17, true),
+        ] {
+            let gdi = d.label_width(text, size, bold);
+            let mut out = String::new();
+            for weight in if bold { vec![600, 700] } else { vec![400] } {
+                for natural in [0, 1, 2] {
+                    for kern in [0, 1] {
+                        let font = dwrite
+                            .CreateTextFormat(
+                                wide!("Segoe UI"),
+                                None,
+                                DWRITE_FONT_WEIGHT(weight),
+                                DWRITE_FONT_STYLE_NORMAL,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                size as f32,
+                                wide!("en-gb"),
+                            )
+                            .unwrap();
+                        let utf: Vec<u16> = text.encode_utf16().collect();
+                        let l = if natural == 2 {
+                            dwrite.CreateTextLayout(&utf, &font, 5000., 200.).unwrap()
+                        } else {
+                            dwrite
+                                .CreateGdiCompatibleTextLayout(
+                                    &utf,
+                                    &font,
+                                    5000.,
+                                    200.,
+                                    1.,
+                                    None,
+                                    natural == 1,
+                                )
+                                .unwrap()
+                        };
+                        if kern == 0 {
+                            let t = dwrite.CreateTypography().unwrap();
+                            t.AddFontFeature(DWRITE_FONT_FEATURE {
+                                nameTag: DWRITE_FONT_FEATURE_TAG_KERNING,
+                                parameter: 0,
+                            })
+                            .unwrap();
+                            l.SetTypography(
+                                &t,
+                                DWRITE_TEXT_RANGE {
+                                    startPosition: 0,
+                                    length: utf.len() as u32,
+                                },
+                            )
+                            .unwrap();
+                        }
+                        let mut m = Default::default();
+                        l.GetMetrics(&mut m).unwrap();
+                        out +=
+                            &format!(" w{weight}n{natural}k{kern}={:.1}/{:.1}", m.width, m.height);
+                    }
+                }
+            }
+            println!("::notice::probe {text:?} {size} {bold}: gdi {gdi}{out}");
+        }
+        let f = font(17, true);
+        SelectObject(d.0, f);
+        let mut name = [0u16; 64];
+        GetTextFaceW(d.0, 64, name.as_mut_ptr());
+        let mut m = TEXTMETRICW::default();
+        GetTextMetricsW(d.0, &mut m);
+        println!(
+            "::notice::probe face {} weight {} overhang {} h {} asc {}",
+            String::from_utf16_lossy(&name),
+            m.tmWeight,
+            m.tmOverhang,
+            m.tmHeight,
+            m.tmAscent
+        );
+    }
+}
