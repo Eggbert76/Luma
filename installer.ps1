@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $exe = Get-Item 'target\release\Fynvi.exe'
-if ($exe.VersionInfo.FileVersion -ne '4.4.0') { throw 'Build Fynvi 4.4.0 first.' }
+if ($exe.VersionInfo.FileVersion -ne '4.4.1') { throw 'Build Fynvi 4.4.1 first.' }
 .\audit-release.ps1
 $tool = (New-Item -ItemType Directory -Force 'target\inno-tool').FullName
 $compiler = Join-Path $tool 'compiler\ISCC.exe'
@@ -24,4 +24,4 @@ if (!$icon) { throw 'Build Fynvi first to generate fynvi.ico.' }
 Copy-Item -LiteralPath $icon.FullName -Destination (Join-Path $stage 'fynvi.ico') -Force
 & $compiler 'installer.iss'
 if ($LASTEXITCODE -ne 0) { throw "Installer compiler failed: $LASTEXITCODE" }
-Get-Item 'outputs\Fynvi-4.4.0-Setup.exe'
+Get-Item 'outputs\Fynvi-4.4.1-Setup.exe'
