@@ -52,11 +52,11 @@ jobs:
       - name: Test machine-wide installation and uninstall
         shell: pwsh
         run: |
-          $setup = (Get-Item outputs/Fynvi-4.4.0-Setup.exe).FullName
+          $setup = (Get-Item outputs/Fynvi-4.4.1-Setup.exe).FullName
           $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
           $app = Join-Path $env:ProgramFiles 'Fynvi'
-          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.4.0') { throw 'Wrong installed version' }
+          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.4.1') { throw 'Wrong installed version' }
           if ((Get-FileHash (Join-Path $app 'libmpv-2.dll')).Hash -ne '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A') { throw 'Playback engine mismatch' }
           if ((Get-FileHash (Join-Path $app 'WebView2Loader.dll')).Hash -ne '462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF') { throw 'WebView2 loader mismatch' }
           $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
