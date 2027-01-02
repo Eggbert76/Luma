@@ -1,0 +1,37 @@
+
+TAB [36, 12, 140, 54] Home
+TAB [181, 17, 95, 42] Home
+TAB [276, 17, 95, 42] Movies
+TAB [371, 17, 95, 42] Series
+TAB [466, 17, 103, 42] Favourites
+TAB [842, 19, 86, 38] Explore
+TAB [940, 19, 208, 38] Search box
+TAB [1216, 19, 38, 38] Activity
+TAB [1266, 19, 38, 38] Settings
+TAB [1151, 21, 34, 34] Search go
+TAB [1230, 86, 174, 36] Preview
+TAB [1308, 169, 48, 78] spotlight 6
+TAB [1356, 169, 48, 78] spotlight 1
+TAB [36, 303, 144, 44] play Saltglass
+TAB [190, 303, 139, 44] info Saltglass
+TAB [805, 303, 77, 43] spotlight 0
+TAB [892, 303, 77, 43] spotlight 1
+TAB [979, 303, 77, 43] spotlight 2
+TAB [1066, 303, 77, 43] spotlight 3
+TAB [1153, 303, 77, 43] spotlight 4
+TAB [1240, 303, 77, 43] spotlight 5
+TAB [1327, 303, 77, 43] spotlight 6
+TAB [36, 471, 445, 206] open The Signal Room
+TAB [497, 471, 445, 206] open Undertow
+TAB [958, 471, 445, 206] open Glass Harbour
+TAB [430, 480, 40, 35] menu The Signal Room
+TAB [891, 480, 40, 35] menu Undertow
+TAB [1352, 480, 40, 35] menu Glass Harbour
+TAB [410, 592, 52, 52] play The Signal Room
+TAB [871, 592, 52, 52] play Undertow
+TAB [1332, 592, 52, 52] play Glass Harbour
+TAB [1366, 706, 38, 38] row arrow
+ACCENT movie0 glows ["fad7a1"]
+ACCENT movie4 glows ["9d7b34"]
+ACCENT movie6 glows ["eef1f8"]
+
