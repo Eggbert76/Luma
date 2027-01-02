@@ -16,7 +16,7 @@ jobs:
           New-Item -ItemType Directory -Force target | Out-Null
           $env:FYNVI_AUDIT = '1'
           cargo test --release --locked --bin Fynvi --no-run
-          $exe = (Get-ChildItem target/release/deps/Fynvi-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          $exe = (Get-ChildItem target/release -Recurse -Filter Fynvi-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
           & $exe --exact check::window_render --nocapture 2>&1 | Tee-Object shots.log
           $env:FYNVI_DPI = '144'
           & $exe --exact check::window_render --nocapture 2>&1 | Tee-Object shots150.log
