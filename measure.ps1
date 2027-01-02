@@ -184,10 +184,15 @@ function Measure-Run([string]$Exe, [string]$Timing) {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $gpu = @(while ($clock.Elapsed.TotalSeconds -lt $IdleSeconds) { Get-GpuSample $app.Id; Start-Sleep 1 })
         $app.Refresh()
+        $gpuLoad = $gpuMemory = $null
+        if ($gpu.Count) {
+            $gpuLoad = ($gpu | Measure-Object Load -Average).Average
+            $gpuMemory = ($gpu | Measure-Object Memory -Average).Average
+        }
         $extra = [ordered]@{
             'Idle CPU (% of one core)' = ($app.TotalProcessorTime.TotalMilliseconds - $cpu) / $clock.Elapsed.TotalMilliseconds * 100
-            'Idle GPU (%)' = if ($gpu.Count) { ($gpu | Measure-Object Load -Average).Average }
-            'GPU memory (MB)' = if ($gpu.Count) { ($gpu | Measure-Object Memory -Average).Average }
+            'Idle GPU (%)' = $gpuLoad
+            'GPU memory (MB)' = $gpuMemory
             'Idle memory, working set (MB)' = $app.WorkingSet64 / 1MB
             'Idle memory, private (MB)' = $app.PrivateMemorySize64 / 1MB
         }
