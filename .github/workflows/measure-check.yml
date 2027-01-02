@@ -11,29 +11,35 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Build
         shell: pwsh
-        run: .\build-release.ps1
+        run: |
+          New-Item kit, base -ItemType Directory | Out-Null
+          .\build-release.ps1
+          Copy-Item target\release\Fynvi.exe kit
+          git worktree add ..\base44 5dd99e7
+          ..\base44\build-release.ps1
+          Copy-Item ..\base44\target\release\Fynvi.exe $env:GITHUB_WORKSPACE\base
       - name: Runtimes
         shell: powershell
         run: |
           .\runtime.ps1
-          New-Item kit -ItemType Directory | Out-Null
-          Copy-Item target\release\Fynvi.exe kit
-          Get-ChildItem "$env:LOCALAPPDATA\Fynvi\Runtime" -Recurse -Include libmpv-2.dll,WebView2Loader.dll | Copy-Item -Destination kit
+          Get-ChildItem "$env:LOCALAPPDATA\Fynvi\Runtime" -Recurse -Include libmpv-2.dll,WebView2Loader.dll | ForEach-Object { Copy-Item $_ kit; Copy-Item $_ base }
           Get-ChildItem kit
       - uses: actions/upload-artifact@v4
         with:
           name: fynvi-4.4-timing
-          path: kit/Fynvi.exe
+          path: base/Fynvi.exe
       - name: Measure against a made-up server
         shell: powershell
         run: |
           Set-DisplayResolution -Width 1920 -Height 1080 -Force
           Start-Process python -ArgumentList '.github\measure-check\server.py' -RedirectStandardOutput server.log -RedirectStandardError server.err
-          Start-Sleep 3
+          while (!(Test-NetConnection 127.0.0.1 -Port 8096 -InformationLevel Quiet)) { Start-Sleep 1 }
           .\.github\measure-check\signin.ps1 (Resolve-Path kit\Fynvi.exe).Path
-          .\measure.ps1 -Baseline kit\Fynvi.exe -Candidate kit\Fynvi.exe -Runs 3 -SettleSeconds 3 -IdleSeconds 5 -Output out
+          .\measure.ps1 -Baseline base\Fynvi.exe -Candidate kit\Fynvi.exe -Runs 3 -SettleSeconds 3 -IdleSeconds 5 -Output out
           $env:LOCALAPPDATA = "$pwd\signed-out"
           New-Item signed-out\Fynvi -ItemType Directory | Out-Null
           try { .\measure.ps1 -Baseline kit\Fynvi.exe -Runs 1 -Output out2; throw 'missed' } catch { Write-Host "Signed out: $_" }
