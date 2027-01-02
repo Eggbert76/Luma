@@ -740,3 +740,103 @@ pub unsafe fn client(h: HWND) -> (i32, i32) {
     GetClientRect(h, &mut r);
     (r.right, r.bottom)
 }
+/// A library is walked with the keyboard alone, from check::window_render.
+#[cfg(test)]
+pub unsafe fn keyboard_keeps_its_place(u: &mut Ui, mem: HDC) {
+    const SIZE: (i32, i32) = (1180, 774);
+    let card = |u: &Ui| {
+        let r = u.key_focus.expect("focus");
+        u.hits.iter().rev().find(|(o, _)| *o == r).map(|(_, a)| match a {
+            Act::Open(v) => txt(v, "Id").parse().unwrap(),
+            _ => 999,
+        })
+    };
+    // Draw until the scroll and the focus that follows it have settled.
+    let settle = |u: &mut Ui| {
+        for _ in 0..200 {
+            u.render(&Brush(mem), SIZE.0, SIZE.1);
+            u.draw_focus(&Brush(mem), SIZE.0, SIZE.1);
+            u.scroll_clock = Some(std::time::Instant::now() - std::time::Duration::from_millis(33));
+            if !u.animate() && !u.scrolling() {
+                return;
+            }
+        }
+        panic!("never settled");
+    };
+    let old = std::mem::take(&mut u.sections);
+    let items = (0..60)
+        .map(|i| json!({"Id":i.to_string(),"Name":"Title","Type":"Movie"}))
+        .collect();
+    u.sections = vec![("Movies".into(), items)];
+    u.stack.push((Page::Browse("Movies".into(), String::new(), 0), 0));
+    u.key_focus = None;
+    settle(u);
+    // Down goes to the page, then to the card below; Right to its neighbour.
+    while u.key_focus.is_none() || card(u) != Some(0) {
+        u.focus_move(0, 1, SIZE.0, SIZE.1, true);
+        settle(u);
+        while card(u).is_some_and(|n| n != 0 && n < 999) {
+            u.focus_move(-1, 0, SIZE.0, SIZE.1, true);
+            settle(u);
+        }
+    }
+    u.focus_move(1, 0, SIZE.0, SIZE.1, true);
+    settle(u);
+    assert_eq!(card(u), Some(1));
+    let mut seen = vec![1];
+    while seen.last() != Some(&0) && seen.len() < 40 && (u.scroll < u.limit || seen.len() < 3) {
+        u.focus_move(0, 1, SIZE.0, SIZE.1, true);
+        settle(u);
+        let now: i32 = card(u).expect("the focused card stays on screen");
+        let r = u.key_focus.unwrap();
+        assert!(r[1] >= PAGE_TOP && r[1] + r[3] <= SIZE.1, "{now} is cut off: {r:?}");
+        seen.push(now);
+    }
+    let step = seen[1] - seen[0];
+    assert!(step >= 3 && seen.windows(2).all(|p| p[1] - p[0] == step || p[1] >= 54), "{seen:?}");
+    // Tab walks every card in order, scrolling the page to reach it.
+    u.scroll = 0;
+    u.target = 0;
+    u.key_focus = None;
+    settle(u);
+    let mut order = vec![];
+    for _ in 0..400 {
+        let stops = u.focus_order(SIZE.0, SIZE.1);
+        u.focus_tab(&stops, false, SIZE.1, true);
+        settle(u);
+        if let Some(n) = card(u).filter(|n| *n < 999) {
+            if order.last() != Some(&n) {
+                order.push(n);
+            }
+            if n == 59 {
+                break;
+            }
+        }
+    }
+    assert_eq!(order, (0..60).collect::<Vec<i32>>());
+    // Opening a title and going back returns to its card.
+    let at = (u.scroll, u.key_focus);
+    u.activate_focus();
+    assert!(u.detail.is_some());
+    u.render(&Brush(mem), SIZE.0, SIZE.1);
+    u.draw_focus(&Brush(mem), SIZE.0, SIZE.1);
+    u.action(Act::Back);
+    settle(u);
+    assert_eq!((u.scroll, u.key_focus), at);
+    assert_eq!(card(u), Some(59));
+    // The Menu key opens beside the card, and only Escape leaves the menu.
+    u.focus_menu();
+    for key in [65, 40, 9] {
+        u.popup_input(WM_KEYDOWN, key, (0, 0));
+        assert!(u.hub.ctx.popup.is_some());
+    }
+    u.popup_input(WM_KEYDOWN, 27, (0, 0));
+    assert!(u.hub.ctx.popup.is_none());
+    assert_eq!(card(u), Some(59));
+    u.key_focus = None;
+    u.stack.pop();
+    u.sections = old;
+    u.scroll = 0;
+    u.target = 0;
+    u.hub.history.clear();
+}

@@ -1063,6 +1063,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     u.render(&Brush(mem), 936, 552);
     assert!(!u.hits.iter().any(|(_, a)| matches!(a, Act::Spotlight(_))));
     u.prefs = [true; 5];
+    focus::keyboard_keeps_its_place(u, mem);
     u.action(Act::Info(
         json!({"Type":"Series","Name":"Test series","Id":"demo","BackdropImageTags":["art"]}),
     ));
