@@ -1226,31 +1226,7 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         .collect();
     let mean = gaps.iter().sum::<u32>() as f64 / gaps.len() as f64;
     let far = gaps.iter().filter(|g| **g > 24).count() as f64 * 100. / gaps.len() as f64;
-    println!("::notice::Paths {name} {w}x{h}: mean difference {mean:.3} of 255, {far:.3}% of pixels above 24");
-    let share = |low: u32, high: u32| {
-        gaps.iter().filter(|g| (low..=high).contains(*g)).count() * 1000 / gaps.len()
-    };
-    let cells: Vec<_> = (0..40)
-        .map(|n| {
-            let (cw, ch) = (w / 8, h / 5);
-            let (x, y) = (n % 8 * cw, n / 8 * ch);
-            (y..y + ch)
-                .flat_map(|j| (x..x + cw).map(move |i| (i, j)))
-                .map(|(i, j)| gaps[(j * w + i) as usize])
-                .sum::<u32>() as i32
-                / (cw * ch)
-        })
-        .collect();
-    println!(
-        "::notice::Spread {name} per mille 0:{} 1-2:{} 3-8:{} 9-24:{} cells {cells:?}",
-        share(0, 0),
-        share(1, 2),
-        share(3, 8),
-        share(9, 24)
-    );
     // Where each line of text landed, as the shift that fits it best.
-    use fynvi_core::scene::Command;
-    let mut worst = std::collections::BTreeMap::new();
     let mut shifts = std::collections::BTreeMap::new();
     for cmd in &scene.commands {
         let fynvi_core::scene::Command::Text { rect, .. } = cmd else {
@@ -1276,38 +1252,18 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
             .min_by_key(|&(dx, dy)| (fit(dx, dy), dx.abs() + dy.abs()))
             .unwrap();
         *shifts.entry(best).or_insert(0) += 1;
-        let Command::Text {
-            text, size, bold, ..
-        } = cmd
-        else {
-            unreachable!()
-        };
-        let ink = (y..y + b)
-            .flat_map(|j| (x..x + a).map(move |i| (i, j)))
-            .map(|(i, j)| {
-                gap(
-                    expected[(j * w + i) as usize],
-                    expected[(y * w + x) as usize],
-                ) as u64
-            })
-            .sum::<u64>()
-            .max(1);
-        let e = worst
-            .entry((*size, *bold))
-            .or_insert((0u64, 0u64, String::new()));
-        e.0 += fit(0, 0) as u64;
-        e.1 += ink;
-        if best != (0, 0) {
-            e.2 = format!("{text}{best:?}");
-        }
     }
-    println!(
-        "::notice::Text {name} {w}x{h}: lines by best (x, y) shift {shifts:?}; ink error {:?}",
-        worst
-            .iter()
-            .map(|(k, (e, i, t))| (*k, e * 100 / i, t.clone()))
-            .collect::<Vec<_>>()
+    eprintln!(
+        "{name} {w}x{h}: mean difference {mean:.3} of 255, {far:.3}% above 24, text shifts {shifts:?}"
     );
+    // Wine lacks Segoe UI and blends transparent gradients wrongly.
+    if std::env::var_os("WINEPREFIX").is_none() {
+        assert!(mean < 3. && far < 3., "{name} {w}x{h} looks different");
+        assert!(
+            shifts.keys().all(|(dx, dy)| *dy == 0 && dx.abs() < 2),
+            "{name} {w}x{h} moved text"
+        );
+    }
     if std::env::var_os("LUMA_PREVIEW").is_some() {
         dump(mem, w, h, &format!("{name}-processor-"));
         dump(canvas.dc, w, h, &format!("{name}-direct2d-"));
@@ -1335,7 +1291,7 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
             let scene = native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
             assert!(target.draw(&scene));
         });
-        println!("::notice::Times {name} {w}x{h}, microseconds (median, p95): processor {processor:?}, recording alone {record:?}, recording and software Direct2D {whole:?}");
+        eprintln!("Times {name} {w}x{h}, microseconds (median, p95): processor {processor:?}, recording alone {record:?}, recording and software Direct2D {whole:?}");
     }
     // Losing the device's pictures must be reported, not shown as gaps.
     drop(target);

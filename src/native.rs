@@ -700,35 +700,30 @@ impl NativeRenderer {
 }
 
 #[test]
-fn probe_tmp() {
+fn texture_cache_is_bounded_and_keeps_the_current_frame() {
     unsafe {
         let dc = GetDC(null_mut());
-        let (w, h) = (56, 23);
-        for size in [15, 17] {
-            for bold in [true, false] {
-                for direct in [false, true] {
-                    let mut c = window::Surface::new(dc);
-                    assert!(c.reserve(dc, w, h));
-                    PatBlt(c.dc, 0, 0, w, h, BLACKNESS);
-                    if direct {
-                        let mut t = NativeRenderer::to_memory(c.dc, (w, h)).unwrap();
-                        let s = record_compatible(w, h, || {
-                            let d = Brush::native();
-                            d.soft_panel([0, 0, w, h], 0xff000000, 0);
-                            d.label([2, 0, 200, h], "Meridian", size, 0xffffff, bold, false);
-                        });
-                        assert!(t.draw(&s));
-                    } else {
-                        Brush(c.dc).label([2, 0, 200, h], "Meridian", size, 0xffffff, bold, false);
-                    }
-                    GdiFlush();
-                    let px: String = (0..h)
-                        .flat_map(|y| c.row(y, w).to_vec())
-                        .map(|p| format!("{:x}{:x}{:x}", p >> 20 & 15, p >> 12 & 15, p >> 4 & 15))
-                        .collect();
-                    println!("::notice::probe {size} {bold} {direct} {px}");
-                }
-            }
+        let mut canvas = window::Surface::new(dc);
+        assert!(canvas.reserve(dc, 64, 64));
+        let mut target = NativeRenderer::to_memory(canvas.dc, (64, 64)).unwrap();
+        let size = (1024, 1024);
+        let held = || TEXTURES.with(|t| (t.borrow().bytes, t.borrow().held.len() as u64));
+        let keep = TEXTURE_BUDGET / bytes(size);
+        for id in 0..keep + 20 {
+            let scene = record(64, 64, || {
+                image([0, 0, 64, 64], 8., 1., (id, size, true), || {
+                    vec![0xff336699; 1 << 20]
+                });
+            });
+            assert!(target.draw(&scene));
+            // The newest picture is always among those kept.
+            assert!(target.draw(&scene));
+            assert!(held().0 <= TEXTURE_BUDGET && held().0 == held().1 * bytes(size));
         }
+        assert_eq!(held().1, keep);
+        drop(target);
+        assert_eq!(held(), (0, 0));
+        drop(canvas);
+        ReleaseDC(null_mut(), dc);
     }
 }
