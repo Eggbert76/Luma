@@ -22,7 +22,7 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy diagnostics
-        run: cargo clippy --workspace --locked --all-targets
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Compile release
         shell: pwsh
         run: .\build-release.ps1
