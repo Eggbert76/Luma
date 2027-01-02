@@ -1,0 +1,50 @@
+# Temporary: proves measure.ps1 on real Windows. Removed before review.
+name: Measurement check
+on:
+  push:
+    branches: [claude/project-thread-axn3h5]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: pwsh
+        run: .\build-release.ps1
+      - name: Runtimes
+        shell: powershell
+        run: |
+          .\runtime.ps1
+          New-Item kit -ItemType Directory | Out-Null
+          Copy-Item target\release\Fynvi.exe kit
+          Get-ChildItem "$env:LOCALAPPDATA\Fynvi\Runtime" -Recurse -Include libmpv-2.dll,WebView2Loader.dll | Copy-Item -Destination kit
+          Get-ChildItem kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fynvi-4.4-timing
+          path: kit/Fynvi.exe
+      - name: Measure against a made-up server
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Start-Process python -ArgumentList '.github\measure-check\server.py' -RedirectStandardOutput server.log -RedirectStandardError server.err
+          Start-Sleep 3
+          .\.github\measure-check\signin.ps1 (Resolve-Path kit\Fynvi.exe).Path
+          .\measure.ps1 -Baseline kit\Fynvi.exe -Candidate kit\Fynvi.exe -Runs 2 -SettleSeconds 3 -IdleSeconds 5 -Output out
+      - name: What was left behind
+        if: always()
+        shell: powershell
+        run: |
+          Get-ChildItem $env:TEMP -Filter fynvi-measure-* | Select-Object FullName
+          Get-ChildItem out -ErrorAction SilentlyContinue
+          Get-Content out\Baseline-1.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch ' (frame|scroll) ' }
+          Get-Content server.log -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Playing' } | Select-Object -Last 30
+          Get-Content server.err -Tail 5 -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measurements
+          path: out
