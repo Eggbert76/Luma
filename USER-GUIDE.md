@@ -155,7 +155,7 @@ Open Jellyfin Web through Settings or F6. Back to Fynvi or F6 returns from eithe
 
 Discord Rich Presence is off by default, including when upgrading from an older version with a custom ID. Open Discord for Windows, enable activity sharing in Discord's Activity Privacy settings and turn on Settings > Integrations > Discord Rich Presence in Fynvi. Start a film or episode to share its title and pause state. The switch applies to all Fynvi profiles under this Windows account. Switch it off to clear the activity. Fynvi includes the public application ID and requires no Discord token.
 
-Fynvi keeps settings, watchlist metadata, browser profiles and cached images under %LOCALAPPDATA%\Fynvi (or the existing %LOCALAPPDATA%\Luma profile). The artwork cache reuses files for seven days and prunes toward 256 MiB per account on the first new cache write of a session. Native sign-out clears the session token. The cache and preferences remain. Close Fynvi before removing those files.
+Fynvi keeps settings, watchlist metadata, browser profiles and cached images under %LOCALAPPDATA%\Fynvi (or the existing %LOCALAPPDATA%\Luma profile). The artwork cache reuses files for seven days and prunes toward 256 MiB per account on the first new cache write of a session. Native sign-out clears the session token. The cache and preferences remain. Close Fynvi before removing those files. Each start also keeps a copy of readable settings as options.backup.json. If options.json is damaged, Fynvi restores that copy and keeps the damaged file as options.damaged.json. To clear settings and the watchlist completely, remove all three files.
 
 ## Optional automatic updates
 
