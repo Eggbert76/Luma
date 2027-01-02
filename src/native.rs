@@ -232,6 +232,7 @@ pub struct NativeRenderer {
     dwrite: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
+    lines: HashMap<(String, FontKey, i32), IDWriteTextLayout>,
     size: (i32, i32),
 }
 impl Drop for NativeRenderer {
@@ -247,11 +248,17 @@ impl Drop for NativeRenderer {
 }
 impl NativeRenderer {
     pub unsafe fn new(h: HWND, size: (i32, i32)) -> Result<Self> {
-        Self::create(h, size, D2D1_RENDER_TARGET_TYPE_HARDWARE)
+        let target = Self::create(h, size, D2D1_RENDER_TARGET_TYPE_HARDWARE);
+        // Test machines may have no graphics card.
+        #[cfg(test)]
+        let target = target.or_else(|_| Self::create(h, size, D2D1_RENDER_TARGET_TYPE_SOFTWARE));
+        target
     }
+    /// Make the next draw fail as it does when the graphics device is lost.
     #[cfg(test)]
-    pub unsafe fn test_target(h: HWND, size: (i32, i32)) -> Result<Self> {
-        Self::new(h, size).or_else(|_| Self::create(h, size, D2D1_RENDER_TARGET_TYPE_SOFTWARE))
+    pub fn lose_device(&mut self) {
+        self.window = None;
+        self.size = (0, 0);
     }
     unsafe fn create(h: HWND, size: (i32, i32), kind: D2D1_RENDER_TARGET_TYPE) -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -302,6 +309,7 @@ impl NativeRenderer {
             dwrite,
             brush,
             fonts: HashMap::new(),
+            lines: HashMap::new(),
             size,
         })
     }
@@ -378,7 +386,11 @@ impl NativeRenderer {
         let font = self.dwrite.CreateTextFormat(
             family,
             None,
-            DWRITE_FONT_WEIGHT(crate::paint::text_weight(key.size, key.bold)),
+            DWRITE_FONT_WEIGHT(match crate::paint::text_weight(key.size, key.bold) {
+                // GDI has no semibold in the Segoe UI family and picks bold.
+                600 if key.compatible => 700,
+                weight => weight,
+            }),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             key.size.max(1) as f32,
@@ -412,6 +424,42 @@ impl NativeRenderer {
         }
         self.fonts.insert(key, font.clone());
         Ok(font)
+    }
+    /// One line as GDI sets it: whole-pixel advances and no kerning.
+    unsafe fn line(&mut self, text: &str, key: FontKey, width: i32) -> Result<IDWriteTextLayout> {
+        let name = (text.to_owned(), key, width);
+        if let Some(line) = self.lines.get(&name) {
+            return Ok(line.clone());
+        }
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        let font = self.font(key)?;
+        // Lines are as tall as their font, so the height only has to fit it.
+        let line = self.dwrite.CreateGdiCompatibleTextLayout(
+            &utf,
+            &font,
+            width as f32,
+            key.size as f32 * 2.,
+            1.,
+            None,
+            false,
+        )?;
+        let plain = self.dwrite.CreateTypography()?;
+        plain.AddFontFeature(DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG_KERNING,
+            parameter: 0,
+        })?;
+        line.SetTypography(
+            &plain,
+            DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: utf.len() as u32,
+            },
+        )?;
+        if self.lines.len() >= 512 {
+            self.lines.clear();
+        }
+        self.lines.insert(name, line.clone());
+        Ok(line)
     }
     pub unsafe fn draw(&mut self, scene: &Scene) -> bool {
         if !scene.balanced() || scene.size.0 <= 0 || scene.size.1 <= 0 {
@@ -464,8 +512,21 @@ impl NativeRenderer {
                             wrap: !scene.compatible && !center && !icon && r[3] >= 60,
                             compatible: scene.compatible,
                         };
-                        let font = self.font(key)?;
                         self.brush.SetColor(&color(*argb));
+                        if scene.compatible && !icon {
+                            let line = self.line(text, key, r[2])?;
+                            let mut origin = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+                            origin.startPoint.X = r[0] as f32;
+                            origin.startPoint.Y = r[1] as f32;
+                            self.target.DrawTextLayout(
+                                origin.startPoint,
+                                &line,
+                                &self.brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                            continue;
+                        }
+                        let font = self.font(key)?;
                         let utf: Vec<u16> = text.encode_utf16().collect();
                         self.target.DrawText(
                             &utf,

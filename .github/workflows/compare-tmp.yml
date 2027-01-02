@@ -16,5 +16,8 @@ jobs:
           cargo test --release --locked --bin Fynvi check::window_render -- --exact --nocapture 2>&1 | Tee-Object -Variable out | Out-Null
           $code = $LASTEXITCODE
           $lines = $out | ForEach-Object { "$_" } | Where-Object { $_ -match 'notice|panicked|error|assert|render microseconds' } | ForEach-Object { $_ -replace '::notice::', '' }
-          Write-Output ("::notice title=result::exit $code%0A" + ($lines -join '%0A'))
+          $lines = @("exit $code") + @($lines)
+          for ($i = 0; $i -lt $lines.Count; $i += 9) {
+            Write-Output ("::notice title=part$i::" + (($lines[$i..[Math]::Min($i + 8, $lines.Count - 1)]) -join '%0A'))
+          }
           exit $code

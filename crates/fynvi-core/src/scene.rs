@@ -58,7 +58,8 @@ pub struct Scene {
     pub commands: Vec<Command>,
     /// Lay out text and icons exactly as the processor path does.
     pub compatible: bool,
-    clips: Vec<(Rect, Option<f32>)>,
+    /// Each clip, and the rounded outline it lies in.
+    clips: Vec<(Rect, Option<(Rect, f32)>)>,
 }
 impl Scene {
     pub fn new(width: i32, height: i32) -> Self {
@@ -77,13 +78,13 @@ impl Scene {
         match &mut cmd {
             Command::PushClip(rect) => {
                 let inner = intersect(clip, *rect).unwrap_or([0, 0, 0, 0]);
-                self.clips.push((inner, None));
+                self.clips.push((inner, round));
                 self.commands.push(Command::PushClip(inner));
             }
-            // shortcut: rounds fills and images that cover the clip, and every
+            // shortcut: rounds fills and images that cover the outline, and every
             // gradient; use a real mask if smaller shapes must be cut too.
             Command::PushRound(rect, radius) => {
-                self.clips.push((*rect, Some(*radius)));
+                self.clips.push((*rect, Some((*rect, *radius))));
                 self.commands.push(Command::PushClip(*rect));
             }
             Command::PopClip => {
@@ -101,14 +102,14 @@ impl Scene {
                 if !self.visible(rect) {
                     return;
                 }
-                if let Some(r) = round {
+                if let Some((outline, r)) = round {
                     match &mut cmd {
                         Command::Fill { radius, .. } | Command::Image { radius, .. }
-                            if rect == clip =>
+                            if rect == outline =>
                         {
                             *radius = r
                         }
-                        Command::Gradient { round, .. } => *round = Some((clip, r)),
+                        Command::Gradient { round, .. } => *round = Some((outline, r)),
                         _ => {}
                     }
                 }
@@ -154,6 +155,7 @@ fn round_clip_shapes_covering_fills_images_and_gradients() {
     scene.push(Command::PushRound(card, 40.));
     scene.push(image(card));
     scene.push(image([20, 20, 10, 10]));
+    scene.push(Command::PushClip([14, 14, 72, 72]));
     scene.push(Command::Gradient {
         rect: [10, 50, 80, 40],
         from: 0,
@@ -162,15 +164,16 @@ fn round_clip_shapes_covering_fills_images_and_gradients() {
         round: None,
     });
     scene.push(Command::PopClip);
+    scene.push(Command::PopClip);
     scene.push(image(card));
     assert!(scene.balanced());
     let radius = |i: usize| match scene.commands[i] {
         Command::Image { radius, .. } => radius,
         _ => panic!("expected an image"),
     };
-    assert_eq!((radius(1), radius(2), radius(5)), (40., 12., 12.));
+    assert_eq!((radius(1), radius(2), radius(7)), (40., 12., 12.));
     assert!(matches!(
-        scene.commands[3],
+        scene.commands[4],
         Command::Gradient { round: Some((rect, r)), .. } if rect == card && r == 40.
     ));
 }

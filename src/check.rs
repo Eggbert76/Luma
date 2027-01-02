@@ -678,7 +678,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::ServerActivity)));
     assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::Dashboard)));
     let mut native_target =
-        native::NativeRenderer::test_target(h, (936, 552)).expect("Direct2D render target");
+        native::NativeRenderer::new(h, (936, 552)).expect("Direct2D render target");
     for (category, _, _) in settings::Category::ALL {
         u.action(Act::SettingsPage(category));
         for (width, height) in [(936, 552), (1440, 800), (3440, 1440)] {
@@ -1227,6 +1227,27 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
     let mean = gaps.iter().sum::<u32>() as f64 / gaps.len() as f64;
     let far = gaps.iter().filter(|g| **g > 24).count() as f64 * 100. / gaps.len() as f64;
     println!("::notice::Paths {name} {w}x{h}: mean difference {mean:.3} of 255, {far:.3}% of pixels above 24");
+    let share = |low: u32, high: u32| {
+        gaps.iter().filter(|g| (low..=high).contains(*g)).count() * 1000 / gaps.len()
+    };
+    let cells: Vec<_> = (0..40)
+        .map(|n| {
+            let (cw, ch) = (w / 8, h / 5);
+            let (x, y) = (n % 8 * cw, n / 8 * ch);
+            (y..y + ch)
+                .flat_map(|j| (x..x + cw).map(move |i| (i, j)))
+                .map(|(i, j)| gaps[(j * w + i) as usize])
+                .sum::<u32>() as i32
+                / (cw * ch)
+        })
+        .collect();
+    println!(
+        "::notice::Spread {name} per mille 0:{} 1-2:{} 3-8:{} 9-24:{} cells {cells:?}",
+        share(0, 0),
+        share(1, 2),
+        share(3, 8),
+        share(9, 24)
+    );
     // Where each line of text landed, as the shift that fits it best.
     let mut shifts = std::collections::BTreeMap::new();
     for cmd in &scene.commands {

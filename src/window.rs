@@ -1213,6 +1213,36 @@ unsafe fn repaint(h: HWND, paint_dc: HDC, force: bool) {
         ReleaseDC(h, dc);
     }
 }
+/// A library page is drawn by Direct2D. Losing the device shows the same page
+/// from the processor at once, and Direct2D returns after another screen.
+#[cfg(test)]
+unsafe fn native_fallback_check(h: HWND, state: &RefCell<View>) {
+    let mut client = RECT::default();
+    GetClientRect(h, &mut client);
+    let by_processor = || {
+        repaint(h, null_mut(), true);
+        let view = state.borrow();
+        assert!(view.ui.hits.iter().any(|(_, a)| matches!(a, Act::Open(_))));
+        assert_eq!(view.native_failed, view.buffer.rendered != (0, 0));
+        view.native_failed
+    };
+    let library = (Page::Browse("Movies".into(), String::new(), 0), 0);
+    state.borrow_mut().ui.stack.push(library.clone());
+    assert!(!by_processor());
+    state.borrow_mut().native.as_mut().unwrap().lose_device();
+    assert!(by_processor());
+    assert_eq!(
+        state.borrow().buffer.rendered,
+        (client.right, client.bottom)
+    );
+    assert!(by_processor(), "a lost device is not retried every frame");
+    state.borrow_mut().ui.stack.pop();
+    repaint(h, null_mut(), true);
+    state.borrow_mut().ui.stack.push(library);
+    assert!(!by_processor());
+    state.borrow_mut().ui.stack.pop();
+    repaint(h, null_mut(), true);
+}
 #[cfg(test)]
 unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
     {
@@ -1276,6 +1306,7 @@ unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
             && r[2] == 38));
         eprintln!("Synchronous frame {} x {}", rect.right, rect.bottom);
     };
+    native_fallback_check(h, state);
     SendMessageW(h, WM_ENTERSIZEMOVE, 0, 0);
     for (w, b) in [
         (1180, 774),
