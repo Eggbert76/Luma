@@ -1,15 +1,41 @@
 # Changelog
 
-## Unreleased
+## 4.5.0 - Engine
 
+Drawing and artwork
+- Draw library grids, season lists and title pages with Direct2D on supported graphics hardware. Home, menus, search and the player controls keep the earlier drawing path, which also takes over if Direct2D fails.
+- Compose a title page's background once instead of on every frame.
+- Load only the artwork on screen, in order, and stop waiting for artwork from pages you have left.
+- Decode artwork in the background, at the size it is drawn.
+
+Playback
+- Reconnect at the same position when a stream is cut off, keeping volume, speed and tracks. Fynvi tries for at least 30 seconds before it reports an error.
+- Act on pause, seek and track changes as soon as they are made, and close promptly while a video is still loading.
+- Remember audio and subtitle choices for films as well as series.
+
+Reliability and security
+- Repeat a library request once when the connection drops before the server replies. Changes, such as marking an item watched, are never sent twice.
+- Keep a copy of settings and the local watchlist from the last good start. If the settings file is damaged, restore that copy and keep the damaged file, instead of silently starting from defaults.
+- Stop a title page's remaining requests when you leave it.
 - Update serde_json and serde to fix three published security advisories, including a stack overflow when parsing untrusted server responses.
-- Check dependencies against the RustSec advisory database on every change and daily. Clippy warnings now fail the build.
+
+Updates
+- Add Preview releases, off by default, to be offered betas and release candidates.
+- Say why an update check, download or verification failed, and offer Try again.
+- Ask before setup replaces a newer version with an older one. Silent setup refuses.
+
+Accessibility and display
 - Follow Windows display scaling on each screen. Fynvi, its player controls and its text grow with the setting and stay sharp.
 - Use the whole interface from the keyboard: arrow keys move between cards and scroll the page, the Menu key opens a card's actions, and Back returns to the card you came from. The focus outline follows each control's shape.
 - Begin screen reader support. Buttons, cards, menus and messages in the browsing screens have names and can be pressed. The player is not covered yet.
 - Follow the Windows settings for animation, transparency and high contrast until Fynvi's own are changed.
 - Keep text and controls readable over bright artwork, and make scrollbars, switches and field outlines easier to see.
 - Name icon buttons after a short pause, find commands with Ctrl+K, choose Row order and Subtitle language from a menu, and explain problems in plain words.
+
+Development
+- Check dependencies against the RustSec advisory database on every change and daily. Clippy warnings now fail the build.
+- Write the SHA-256 file with each build, and check the checksum and publisher signature when a release is published.
+- Add optional local timing and `measure.ps1` to compare two builds. Timing is off unless requested and records no titles, addresses or account details.
 
 ## 4.4.0 - Refinement
 
