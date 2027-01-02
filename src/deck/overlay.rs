@@ -857,7 +857,9 @@ impl Deck {
                 })
                 .unwrap_or(self.pos)
                 .max(0);
-            let label = if !self.ready {
+            let label = if self.controls.reconnecting {
+                "Reconnecting…".to_owned()
+            } else if !self.ready {
                 "Loading video…".to_owned()
             } else {
                 format!("{} / {}", clock(pos), clock(self.duration.max(0)))

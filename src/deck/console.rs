@@ -1017,6 +1017,8 @@ impl Deck {
             };
             let text = if self.closing {
                 "Saving progress…"
+            } else if self.controls.reconnecting {
+                "Reconnecting…"
             } else if !self.ready {
                 "Opening video…"
             } else if self.controls.info {
@@ -1553,6 +1555,11 @@ mod tests {
                 d.controls.id.clone(),
                 json!({"chapters":[{"StartPositionTicks":120000000,"Name":"Opening"}]}),
             );
+            d.controls.series.clear();
+            d.controls.id = "film".into();
+            assert_eq!(d.track_key(), "film");
+            d.controls.series = "series".into();
+            assert_eq!(d.track_key(), "series");
             d.key(84);
             assert!(d.console.tools);
             d.draw(h, 1180, 720);

@@ -63,6 +63,7 @@ pub enum Msg {
     TrackChoice(bool, String),
     Mixer(i32, bool, i64, i64),
     Ended,
+    Reconnecting,
     PlaybackData(String, Value),
     Sheet(String, i64, Vec<u8>),
     More(u64, Value),
@@ -1035,16 +1036,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     } else {
                         txt(&self.hub.config, "subtitle_memory").to_owned()
                     };
-                    if self.hub.enabled("series_tracks") && !txt(&v, "SeriesId").is_empty() {
+                    deck.prepare(&v, a.clone(), tx.clone());
+                    if self.hub.enabled("series_tracks") {
                         let pref = &self.hub.config["series_tracks_by_user"][hub::key(&a)]
-                            [txt(&v, "SeriesId")];
+                            [deck.track_key()];
                         port.audio_language = txt(pref, "audio").to_owned();
                         if let Some(lang) = pref["sub"].as_str() {
                             port.subtitles = lang != "off";
                             port.subtitle_language = lang.into();
                         }
                     }
-                    deck.prepare(&v, a.clone(), tx.clone());
                     let is_ep = txt(&v, "Type") == "Episode";
                     let poster_id = if is_ep && !txt(&v, "SeriesId").is_empty() {
                         txt(&v, "SeriesId")
@@ -1162,16 +1163,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 }
                 Msg::TrackChoice(audio, lang) => {
                     if let (Some(d), Some(api)) = (&self.deck, &self.api) {
-                        let series = &d.controls.series;
-                        if self.hub.enabled("series_tracks") && !series.is_empty() {
+                        if self.hub.enabled("series_tracks") {
                             self.hub.config["series_tracks_by_user"][hub::key(api)]
-                                [series.as_str()][if audio { "audio" } else { "sub" }] =
-                                json!(lang);
-                            self.hub.save();
-                        } else if !audio && lang != "off" {
-                            self.hub.config["subtitle_memory"] = json!(lang);
-                            self.hub.save();
+                                [d.track_key()][if audio { "audio" } else { "sub" }] = json!(lang);
                         }
+                        // Outside a series, a language also becomes the default.
+                        if (d.controls.series.is_empty() || !self.hub.enabled("series_tracks"))
+                            && !audio
+                            && lang != "off"
+                        {
+                            self.hub.config["subtitle_memory"] = json!(lang);
+                        }
+                        self.hub.save();
                     }
                 }
                 Msg::DashboardAccess(serial, result) => self.dashboard_result(serial, result),
@@ -1446,6 +1449,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         d.sheet(id, n, b)
                     }
                 }
+                Msg::Reconnecting => {
+                    if let Some(d) = &mut self.deck {
+                        d.controls.reconnecting = true;
+                        d.ready = false;
+                        d.motion();
+                    }
+                }
                 Msg::Ended => {
                     if let Some(d) = &mut self.deck {
                         d.controls.ended = true
@@ -1474,6 +1484,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             }
                         }
                         d.ready = true;
+                        d.controls.reconnecting = false;
                         d.auto_skip(
                             self.hub.enabled("auto_intro"),
                             self.hub.enabled("auto_credits"),
