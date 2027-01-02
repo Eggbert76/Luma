@@ -24,7 +24,7 @@ impl Command {
             Self::Fav(true) => ("Add to favourites", 0xeb51),
             Self::Fav(false) => ("Remove from favourites", 0xeb52),
             Self::Info => ("Details", 0xe946),
-            Self::Web => ("More in Jellyfin Web", 0xe774),
+            Self::Web => ("Open in Jellyfin Web", 0xe774),
         }
     }
     fn success(self) -> &'static str {
@@ -40,6 +40,137 @@ impl Command {
 pub enum Popup {
     Item(ItemMenu),
     Seasons(Seasons),
+    Sheet(Sheet),
+}
+/// Text to read, or a question with buttons. `None` only closes the sheet.
+pub struct Sheet {
+    title: String,
+    text: String,
+    buttons: Vec<(&'static str, Option<Act>)>,
+    selected: usize,
+    rows: Vec<Box4>,
+    panel: Box4,
+    /// Text already broken into lines for this width.
+    lines: (i32, Vec<String>),
+    first: usize,
+    shown: usize,
+}
+impl Sheet {
+    /// The last button is chosen first, so Enter never does more than close.
+    pub fn new(title: &str, text: &str, buttons: Vec<(&'static str, Option<Act>)>) -> Self {
+        Self {
+            title: title.into(),
+            text: text.into(),
+            selected: buttons.len() - 1,
+            buttons,
+            rows: vec![],
+            panel: [0; 4],
+            lines: (0, vec![]),
+            first: 0,
+            shown: 1,
+        }
+    }
+    unsafe fn draw(&mut self, d: &Brush, w: i32, h: i32) {
+        const LINE: i32 = 26;
+        let pw = (w - 48).min(620);
+        let inner = pw - 64;
+        if self.lines.0 != inner {
+            self.lines = (inner, d.lines(&self.text, 17, inner));
+        }
+        let total = self.lines.1.len();
+        self.shown = total.min(((h - 300) / LINE).clamp(1, 16) as usize);
+        self.first = self.first.min(total - self.shown);
+        let ph = 76 + self.shown as i32 * LINE + 84;
+        let (x, y) = ((w - pw) / 2, ((h - ph) / 2).max(60));
+        self.panel = [x, y, pw, ph];
+        d.wash([0, 0, w, h], 0xa1080c12, 0xc0080c12, true);
+        style::frosted(d, self.panel, 40);
+        d.label(
+            [x + 32, y + 20, inner, 44],
+            &self.title,
+            24,
+            FG,
+            true,
+            false,
+        );
+        for (i, line) in self.lines.1[self.first..][..self.shown].iter().enumerate() {
+            let r = [x + 32, y + 76 + i as i32 * LINE, inner, LINE];
+            d.label(r, line, 17, 0xd4dbe7, false, false);
+        }
+        if self.shown < total {
+            let track = self.shown as i32 * LINE;
+            let thumb = (track * self.shown as i32 / total as i32).max(24);
+            let at = (track - thumb) * self.first as i32 / (total - self.shown) as i32;
+            d.soft_panel([x + pw - 16, y + 76 + at, 4, thumb], 0xff000000 | TRACK, 4);
+        }
+        self.rows.clear();
+        let mut right = x + pw - 28;
+        for (i, (label, _)) in self.buttons.iter().enumerate().rev() {
+            let bw = (d.label_width(label, 17, true) + 48).max(120);
+            right -= bw;
+            let r = [right, y + ph - 66, bw, 42];
+            let on = self.selected == i;
+            if on {
+                d.soft_panel(r, 0xff000000 | accent(), 42);
+            } else {
+                style::optical(d, r, 42, false);
+            }
+            d.label(r, label, 17, if on { BG } else { FG }, true, true);
+            self.rows.insert(0, r);
+            right -= 12;
+        }
+    }
+    /// Whether the sheet stays open, and the action to run when it closes.
+    fn input(&mut self, message: u32, key: usize, pt: (i32, i32)) -> (bool, Option<Act>) {
+        let n = self.buttons.len();
+        let last = self.lines.1.len().saturating_sub(self.shown);
+        let at = self.rows.iter().position(|r| inside(*r, pt));
+        match (message, key) {
+            (WM_MOUSEMOVE, _) => self.selected = at.unwrap_or(self.selected),
+            (WM_LBUTTONUP, _) => match at {
+                Some(i) => return (false, self.buttons[i].1.clone()),
+                None => return (inside(self.panel, pt), None),
+            },
+            (WM_MOUSEWHEEL, _) => {
+                let up = (key >> 16) as i16 > 0;
+                self.first = self
+                    .first
+                    .saturating_add_signed(if up { -3 } else { 3 })
+                    .min(last);
+            }
+            (WM_KEYDOWN, 38) => self.first = self.first.saturating_sub(1),
+            (WM_KEYDOWN, 40) => self.first = (self.first + 1).min(last),
+            (WM_KEYDOWN, 33) => self.first = self.first.saturating_sub(self.shown),
+            (WM_KEYDOWN, 34) => self.first = (self.first + self.shown).min(last),
+            (WM_KEYDOWN, 36) => self.first = 0,
+            (WM_KEYDOWN, 35) => self.first = last,
+            (WM_KEYDOWN, 37) => self.selected = (self.selected + n - 1) % n,
+            (WM_KEYDOWN, 9 | 39) => self.selected = (self.selected + 1) % n,
+            (WM_KEYDOWN, 13 | 32) => return (false, self.buttons[self.selected].1.clone()),
+            (WM_KEYDOWN, 27) => return (false, None),
+            _ => {}
+        }
+        (true, None)
+    }
+}
+#[test]
+fn sheet_closes_without_acting_by_default() {
+    let mut s = Sheet::new(
+        "Update",
+        "Text",
+        vec![("Go", Some(Act::Reload)), ("Not now", None)],
+    );
+    s.rows = vec![[0, 0, 10, 10], [20, 0, 10, 10]];
+    s.panel = [0, 0, 100, 100];
+    assert!(matches!(s.input(WM_KEYDOWN, 13, (0, 0)), (false, None)));
+    assert!(matches!(s.input(WM_KEYDOWN, 65, (0, 0)), (true, None)));
+    assert!(matches!(s.input(WM_LBUTTONUP, 0, (50, 50)), (true, None)));
+    assert!(matches!(s.input(WM_LBUTTONUP, 0, (150, 50)), (false, None)));
+    s.input(WM_KEYDOWN, 9, (0, 0));
+    assert!(matches!(
+        s.input(WM_KEYDOWN, 13, (0, 0)),
+        (false, Some(Act::Reload))
+    ));
 }
 pub struct ItemMenu {
     item: Value,
@@ -68,6 +199,12 @@ pub fn season_label(number: i64) -> String {
     }
 }
 
+/// Every menu lies on the page with the same soft edge.
+unsafe fn shadow(d: &Brush, [x, y, w, h]: Box4) {
+    for n in [6, 3] {
+        d.soft_panel([x - n, y + 3 - n, w + n * 2, h + n * 2], 0x36000000, 32);
+    }
+}
 impl Seasons {
     fn reveal(&mut self, count: usize) {
         self.first = self
@@ -116,18 +253,7 @@ impl Seasons {
             } else {
                 by - height - 8
             };
-        for spread in [6, 3] {
-            d.soft_panel(
-                [
-                    x - spread,
-                    y + 3 - spread,
-                    width + spread * 2,
-                    height + spread * 2,
-                ],
-                0x36000000,
-                32,
-            );
-        }
+        shadow(d, [x, y, width, height]);
         style::frosted(d, [x, y, width, height], style::GLASS_CORNER);
         self.rows.clear();
         for (slot, &(number, episodes)) in
@@ -335,16 +461,12 @@ impl Ui {
         self.hub.ctx.popup = Some(Popup::Seasons(Seasons {
             entries: vec![(0, 0); choices.len()],
             choices,
-            anchor: [
-                if self.api.is_none() {
-                    625
-                } else {
-                    self.mouse.0.max(24)
-                },
-                self.mouse.1.max(78),
-                0,
-                0,
-            ],
+            // Under the control that opened it, along its right edge when wide.
+            anchor: match self.focus.anchor {
+                Some([x, y, w, h]) => [x + (w - 340).max(0), y, w, h],
+                None if self.api.is_none() => [625, self.mouse.1.max(78), 0, 0],
+                None => [self.mouse.0.max(24), self.mouse.1.max(78), 0, 0],
+            },
             opened: std::time::Instant::now(),
             focus: 0,
             selected_choice: None,
@@ -352,6 +474,12 @@ impl Ui {
             rows: vec![],
             wheel: 0,
         }));
+    }
+    /// A menu opened with the keyboard starts on its first command.
+    pub(crate) fn popup_first(&mut self) {
+        if let Some(Popup::Item(m)) = self.hub.ctx.popup.as_mut() {
+            m.selected = Some(0);
+        }
     }
     #[cfg(test)]
     pub(crate) fn popup_row(&self, index: usize) -> Option<Box4> {
@@ -433,6 +561,10 @@ impl Ui {
             }
             return;
         }
+        if let Some(Popup::Sheet(s)) = self.hub.ctx.popup.as_mut() {
+            s.draw(d, w, h);
+            return;
+        }
         let Some(Popup::Item(m)) = self.hub.ctx.popup.as_mut() else {
             return;
         };
@@ -440,12 +572,7 @@ impl Ui {
         let b = 66 + 42 * m.commands.len() as i32;
         let x = m.anchor.0.clamp(10, (w - a - 12).max(10));
         let y = m.anchor.1.clamp(79, (h - b - 12).max(79));
-        d.wash([0, 0, w, h], 0x8102060c, 0x9202060c, true);
-        d.panel(
-            [x - 1, y - 1, a + 2, b + 2],
-            style::mix(style::palette().2, FG, 23),
-            26,
-        );
+        shadow(d, [x, y, a, b]);
         style::frosted(d, [x, y, a, b], style::GLASS_CORNER);
         d.label(
             [x + 20, y + 6, a - 40, 40],
@@ -462,7 +589,7 @@ impl Ui {
             m.rows.push(r);
             let hot = m.selected == Some(i);
             if hot {
-                d.panel(r, style::mix(style::palette().2, accent(), 16), 14);
+                d.panel(r, style::mix(style::palette().2, accent(), 20), 16);
             }
             let (label, icon) = c.label();
             d.glyph(
@@ -540,12 +667,22 @@ impl Ui {
                     };
                     return true;
                 }
+                WM_KEYDOWN if key == 9 => {
+                    let back = GetKeyState(16) < 0;
+                    menu.focus = (menu.focus + if back { last } else { 1 }) % (last + 1);
+                    return true;
+                }
+                WM_KEYDOWN if !matches!(key, 27 | 93 | 121) => return false,
                 _ => None,
             };
             if let Some(i) = choice {
                 if let Some((_, a)) = menu.choices.get(i).cloned() {
+                    let focus = self.key_focus.filter(|_| message == WM_KEYDOWN);
                     self.hub.ctx.popup = None;
+                    self.focus.anchor = focus;
                     self.action(a);
+                    self.focus.anchor = None;
+                    self.key_focus = self.key_focus.or(focus.filter(|_| self.detail.is_none()));
                     return true;
                 }
                 if !style::reduced() {
@@ -555,12 +692,24 @@ impl Ui {
                 self.hub.offset = 0;
             }
             self.hub.ctx.popup = None;
-            if message == WM_KEYDOWN {
+            if message == WM_KEYDOWN && self.key_focus.is_none() {
                 self.key_focus = self
                     .hits
                     .iter()
                     .find(|(_, a)| matches!(a, Act::Season | Act::Pick("filters")))
                     .map(|(r, _)| *r);
+            }
+            return true;
+        }
+        if let Some(Popup::Sheet(s)) = self.hub.ctx.popup.as_mut() {
+            let (open, act) = s.input(message, key, pt);
+            if !open {
+                let focus = self.key_focus;
+                self.hub.ctx.popup = None;
+                if let Some(act) = act {
+                    self.action(act);
+                }
+                self.key_focus = self.key_focus.or(focus);
             }
             return true;
         }
@@ -575,16 +724,20 @@ impl Ui {
                     return old != m.selected;
                 }
             }
-            WM_KEYDOWN if matches!(key, 38 | 40) => {
+            WM_KEYDOWN if matches!(key, 9 | 35 | 36 | 38 | 40) => {
                 let n = m.commands.len();
-                m.selected = Some(if key == 38 {
-                    (old.unwrap_or(0) + n - 1) % n
-                } else {
-                    old.map_or(0, |i| (i + 1) % n)
+                let back = key == 38 || key == 9 && unsafe { GetKeyState(16) } < 0;
+                m.selected = Some(match key {
+                    36 => 0,
+                    35 => n - 1,
+                    _ if back => (old.unwrap_or(0) + n - 1) % n,
+                    _ => old.map_or(0, |i| (i + 1) % n),
                 });
                 return true;
             }
-            WM_KEYDOWN if key == 13 => {}
+            WM_KEYDOWN if matches!(key, 13 | 32) && old.is_some() => {}
+            // Any other key than Escape and the Menu key leaves the menu open.
+            WM_KEYDOWN if !matches!(key, 27 | 93 | 121) => return false,
             _ => {
                 self.hub.ctx.popup = None;
                 return true;
@@ -665,8 +818,7 @@ impl Ui {
             return;
         }
         if let Err(e) = result {
-            self.status = e;
-            self.hub.fx.toast("Jellyfin could not save the change");
+            self.status = format!("Jellyfin could not save the change. {e}");
             return;
         }
         let clear = matches!(cmd, Command::Clear | Command::Played(_));

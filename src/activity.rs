@@ -524,7 +524,11 @@ impl Ui {
         );
         d.label(
             [x + 19, y + 41, pw - 108, 22],
-            &format!("{n} visible streams"),
+            &match n {
+                0 => String::new(),
+                1 => "1 active stream".into(),
+                n => format!("{n} active streams"),
+            },
             14,
             DIM,
             false,

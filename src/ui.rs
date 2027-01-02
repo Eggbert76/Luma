@@ -47,6 +47,10 @@ fn unwatched_counts_are_user_specific_and_only_for_series_or_seasons() {
         assert_eq!(unwatched_count(&item), None);
     }
 }
+/// Jellyfin Web, the dashboard and Seerr share one Windows component.
+pub const WEB_MISSING: &str =
+    "Web pages can't open because Microsoft Edge WebView2 is missing. Run the Fynvi installer again to add it.";
+const NO_TITLES: &str = "No titles found.";
 pub enum Msg {
     Poster(u64, String),
     Link(u64, String),
@@ -93,6 +97,9 @@ pub enum Act {
     Transparency,
     HomeOrder,
     SubtitleLanguage,
+    /// A value picked from the menu of a setting.
+    Choose(&'static str, i64),
+    InstallUpdate,
     ActivityRefresh,
     ActivityPage(i32),
     Dashboard,
@@ -194,6 +201,9 @@ pub struct Ui {
     pub busy: bool,
     pub load_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub key_focus: Option<Box4>,
+    pub focus: focus::Focus,
+    /// The message in `status` is about playback that could not start.
+    pub play_failed: bool,
     pub status: String,
     pub mouse: (i32, i32),
     pub hits: Vec<(Box4, Act)>,
@@ -396,123 +406,6 @@ impl Ui {
             let _ = tx.send(Msg::Data(generation, data));
         });
     }
-    pub fn focus_order(&self, width: i32, height: i32) -> Vec<Box4> {
-        let mut rects: Vec<_> = self
-            .hits
-            .iter()
-            .filter_map(|(r, a)| {
-                let center = (r[0] + r[2] / 2, r[1] + r[3] / 2);
-                let allowed = !self.busy
-                    || matches!(
-                        a,
-                        Act::CancelLoad
-                            | Act::Back
-                            | Act::Go(_)
-                            | Act::Search
-                            | Act::Reload
-                            | Act::Logout
-                    );
-                (allowed
-                    && r[2] > 0
-                    && r[3] > 0
-                    && center.0 >= 0
-                    && center.0 < width
-                    && center.1 >= 0
-                    && center.1 < height)
-                    .then_some(*r)
-            })
-            .collect();
-        rects.sort_by_key(|r| (r[1], r[0]));
-        rects.dedup();
-        rects
-    }
-    pub unsafe fn focus_step(&mut self, h: HWND, reverse: bool) {
-        let mut rc = RECT::default();
-        GetClientRect(h, &mut rc);
-        let order = self.focus_order(rc.right, rc.bottom);
-        let login = self.api.is_none() && self.hub.editing.is_empty();
-        let current = GetFocus();
-        let input = self
-            .edits
-            .iter()
-            .position(|e| *e == current && IsWindowVisible(*e) != 0);
-        if self.settings && !self.hub.editing.is_empty() {
-            let index = self
-                .key_focus
-                .and_then(|r| order.iter().position(|o| *o == r));
-            if index.is_some_and(|i| {
-                if reverse {
-                    i == 0
-                } else {
-                    i + 1 == order.len()
-                }
-            }) {
-                self.key_focus = None;
-                SetFocus(self.edits[0]);
-                return;
-            }
-        }
-        if login && !self.busy {
-            if let Some(i) = input.filter(|i| *i < 3) {
-                if (!reverse && i < 2) || (reverse && i > 0) {
-                    SetFocus(self.edits[if reverse { i - 1 } else { i + 1 }]);
-                    self.key_focus = None;
-                    return;
-                }
-            }
-        }
-        if order.is_empty() {
-            self.key_focus = None;
-            return;
-        }
-        let index = self
-            .key_focus
-            .and_then(|r| order.iter().position(|other| *other == r));
-        if login
-            && !self.busy
-            && index.is_some_and(|i| (!reverse && i + 1 == order.len()) || (reverse && i == 0))
-        {
-            self.key_focus = None;
-            SetFocus(self.edits[if reverse { 2 } else { 0 }]);
-            return;
-        }
-        let next = match index {
-            Some(i) if reverse => (i + order.len() - 1) % order.len(),
-            Some(i) => (i + 1) % order.len(),
-            None if reverse => order.len() - 1,
-            None => 0,
-        };
-        SetFocus(h);
-        self.key_focus = Some(order[next]);
-    }
-    pub unsafe fn activate_focus(&mut self) -> bool {
-        let Some(rect) = self.key_focus.take() else {
-            return false;
-        };
-        if let Some((_, act)) = self.hits.iter().rev().find(|(r, _)| *r == rect).cloned() {
-            self.action(act);
-            true
-        } else {
-            false
-        }
-    }
-    pub unsafe fn draw_focus(&mut self, d: &Brush, width: i32, height: i32) {
-        if let Some(r) = self.key_focus {
-            if !self.focus_order(width, height).contains(&r) {
-                self.key_focus = None;
-                return;
-            }
-            let [x, y, a, b] = r;
-            for r in [
-                [x - 2, y - 2, a + 4, 2],
-                [x - 2, y + b, a + 4, 2],
-                [x - 2, y, 2, b],
-                [x + a, y, 2, b],
-            ] {
-                d.panel(r, FG, 0);
-            }
-        }
-    }
     pub unsafe fn action(&mut self, act: Act) {
         self.key_focus = None;
         self.hub.ctx.popup = None;
@@ -551,9 +444,12 @@ impl Ui {
         }
         if self.quick && !matches!(act, Act::Focus) {
             self.quick = false;
-            if matches!(act, Act::Back) {
+            if !matches!(act, Act::Search) {
+                // The text was for finding a command.
                 SetWindowTextW(self.edits[3], w("").as_ptr());
                 SetFocus(GetParent(self.edits[3]));
+            }
+            if matches!(act, Act::Back) {
                 return;
             }
         }
@@ -686,6 +582,7 @@ impl Ui {
         self.key_focus = None;
         let tx = self.tx.clone();
         self.status.clear();
+        self.play_failed = false;
         if self.hub.pending.is_some() && !matches!(act, Act::PlayNext | Act::CancelNext) {
             self.hub.pending = None;
             self.hub.ctx.queue.clear();
@@ -727,7 +624,9 @@ impl Ui {
             | Act::Welcome(_)
             | Act::Transparency
             | Act::HomeOrder
-            | Act::SubtitleLanguage => {}
+            | Act::SubtitleLanguage
+            | Act::Choose(..)
+            | Act::InstallUpdate => {}
             Act::WebHome => {
                 if self.settings {
                     self.settings_state.invalidate();
@@ -746,7 +645,7 @@ impl Ui {
                             [0, 46, rect.right, rect.bottom - 46],
                         );
                         if self.web_home.is_none() {
-                            self.status = "Could not load WebView2 for Jellyfin Web.".into();
+                            self.status = WEB_MISSING.into();
                         }
                     }
                 } else {
@@ -811,8 +710,13 @@ impl Ui {
                 self.action(Act::Play(p))
             }
             Act::Look(i) => {
+                // Each theme brings its accent, unless another one was chosen.
+                const PAIRED: [i64; 5] = [5, 0, 3, 2, 4];
+                let old = style::look();
+                if num(&self.hub.config, "colour") == PAIRED[old] {
+                    self.hub.config["colour"] = json!(PAIRED[i]);
+                }
                 self.hub.config["theme"] = json!(i);
-                self.hub.config["colour"] = json!([5, 0, 3, 2, 4][i]);
                 style::apply(&self.hub.config);
                 self.hub.save();
                 self.hub
@@ -957,6 +861,8 @@ impl Ui {
                     self.hub.end_detail_load();
                     if let Some(old) = self.hub.history.pop() {
                         self.show_detail(old)
+                    } else {
+                        self.key_focus = self.focus.origin.take();
                     }
                 } else if self.stack.len() > 1 {
                     self.stack.pop();
@@ -1003,17 +909,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             Act::Bio => {
                 if let Some(v) = &self.detail {
                     let bio = txt(v, "Overview");
-                    MessageBoxW(
-                        GetParent(self.edits[0]),
-                        w(if bio.is_empty() {
-                            "No biography supplied by Jellyfin."
-                        } else {
-                            bio
-                        })
-                        .as_ptr(),
-                        w(txt(v, "Name")).as_ptr(),
-                        MB_OK,
-                    );
+                    let text = if bio.is_empty() {
+                        "Jellyfin has no biography for this person."
+                    } else {
+                        bio
+                    };
+                    self.hub.ctx.popup = Some(context::Popup::Sheet(context::Sheet::new(
+                        txt(v, "Name"),
+                        text,
+                        vec![("Close", None)],
+                    )));
                 }
             }
             Act::PlayNext => {
@@ -1037,6 +942,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             Err(e) => {
                                 self.busy = false;
                                 self.status = e;
+                                self.play_failed = true;
                                 return;
                             }
                         };
@@ -1257,8 +1163,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         result => {
                             self.status = result
                                 .err()
-                                .unwrap_or_else(|| "No unwatched films found".into());
-                            self.hub.fx.toast(&self.status);
+                                .unwrap_or_else(|| "No unwatched films found.".into());
                         }
                     }
                 }
@@ -1427,7 +1332,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                                 });
                             }
                             if self.sections.iter().all(|s| s.1.is_empty()) {
-                                self.status = "No titles found.".into()
+                                self.status = NO_TITLES.into()
                             }
                         }
                         Err(e) => {
@@ -1564,6 +1469,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         Err(e) => {
                             crate::diagnostics::event("playback_failed");
                             self.status = e;
+                            self.play_failed = true;
                         }
                     }
                 }
@@ -1785,6 +1691,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
     }
     unsafe fn render_page(&mut self, d: &Brush, width: i32, height: i32) {
         self.hits.clear();
+        self.focus_follow();
         self.art_retry_visible = None;
         if self.detail.is_none() {
             self.title_backdrop = None;
@@ -1921,6 +1828,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             self.settings_view(d, width, height);
             self.hub.fx.finish(d, width, height);
+            self.popup_draw(d, width, height);
             return;
         }
         let signed = self.api.is_some();
@@ -2041,7 +1949,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 if self.status.is_empty() {
                     DIM
                 } else {
-                    0xffb491
+                    ALERT
                 },
                 false,
                 false,
@@ -2069,19 +1977,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 .clamp(if series { 266 } else { 292 }, 840);
             let y = 78;
             self.hero(d, [0, y, width, h], &v, height - y - h);
-            self.extra_panel(d, &v, l, y + h + 12, span, height - y - h - 12);
+            // A message has its own row, clear of Play above and the tabs below.
+            let top = y + h + if self.status.is_empty() { 12 } else { 68 };
+            self.extra_panel(d, &v, l, top, span, height - top);
             ART_ACCENT.set(None);
             self.detail = Some(v);
             if !self.status.is_empty() {
-                d.panel([l, y + h - 55, span, 55], PANEL, 14);
-                d.label(
-                    [l + 20, y + h - 55, span - 40, 55],
-                    &self.status,
-                    17,
-                    0xffb491,
-                    true,
-                    false,
-                );
+                self.status_bar(d, [l, y + h + 8, span, 46]);
             }
         } else {
             let mut yy = if width >= 1800 { 108 } else { 92 };
@@ -2259,7 +2161,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         if yy < 77 || r[1] > height {
                             continue;
                         }
-                        let hot = inside(r, self.mouse) || self.key_focus == Some(r);
+                        let hot = inside(r, self.mouse) || self.focused(r);
                         style::matte(d, r, style::CARD_CORNER, hot);
                         self.poster(d, [l + 8, r[1] + 8, 75, 112], v, false, false);
                         d.label(
@@ -2305,7 +2207,8 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         continue;
                     }
                     let r = [x, y, cw, line - 22];
-                    let hot = !self.scrolling() && self.mouse.1 >= 77 && inside(r, self.mouse);
+                    let hot = !self.scrolling()
+                        && (self.mouse.1 >= 77 && inside(r, self.mouse) || self.focused(r));
                     let lift = if hot && self.prefs[3] && !style::reduced() {
                         self.hover_started
                             .map_or(4, |t| card_lift(t.elapsed().as_secs_f32()))
@@ -2337,7 +2240,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                                         glow,
                                         if n == 2 { 65 } else { 16 },
                                     ),
-                                18 + 2 * n,
+                                style::CARD_CORNER + 2 * n,
                             );
                         }
                     }
@@ -2357,7 +2260,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     let progress = pos(v);
                     if hot && !resume {
                         let fade = (ch / 2).min(148);
-                        let saved = d.round_clip([x, y, cw, ch], 20);
+                        let saved = d.round_clip([x, y, cw, ch], style::CARD_CORNER);
                         d.wash([x, y + ch - fade, cw, fade], 0x00050911, 0xff050911, true);
                         d.unclip(saved);
                     }
@@ -2606,54 +2509,52 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 )
             }
             if !self.status.is_empty() {
-                let l = if library.is_some() { l + 10 } else { l };
-                let top = if library.is_some() { 162 } else { 115 };
-                d.label([l, top, span, 44], &self.status, 21, DIM, false, false);
-                if self.busy {
-                    self.button(
-                        d,
-                        [l, top + 45, 140, 36],
-                        "Cancel load",
-                        Act::CancelLoad,
-                        false,
-                    );
-                    for i in 0..4 {
-                        style::shimmer(d, [l + i * (span / 4), top + 95, span / 4 - 14, span / 6])
-                    }
-                } else if self.sections.iter().all(|(_, items)| items.is_empty()) {
-                    if self.status == "No titles found." {
-                        if let Some(name) = library {
-                            let filtered = self.hub.config["library"][name]
-                                .as_object()
-                                .is_some_and(|c| !c.is_empty());
-                            if filtered {
-                                self.button(
-                                    d,
-                                    [l, top + 45, 166, 40],
-                                    "Reset filters",
-                                    Act::Pick("clear"),
-                                    true,
-                                );
-                            } else {
-                                self.button(
-                                    d,
-                                    [l, top + 45, 166, 40],
-                                    "Refresh library",
-                                    Act::Reload,
-                                    false,
-                                );
-                            }
-                        } else {
-                            self.button(
-                                d,
-                                [l, top + 45, 150, 40],
-                                "Back to Home",
-                                Act::Go(Page::Home),
-                                false,
-                            );
-                        }
+                let bare = self.sections.iter().all(|(_, items)| items.is_empty());
+                if !bare {
+                    self.status_bar(d, [l, height - 62, span.min(720), 46]);
+                } else {
+                    let heading = match &page {
+                        Page::Home => "Home",
+                        Page::Browse(n, ..) | Page::Series(_, n) => n,
+                    };
+                    let top = if width >= 1800 { 108 } else { 92 };
+                    let size = if width > 2050 { 34 } else { 26 };
+                    d.label([l, top, span - 145, 42], heading, size, FG, true, false);
+                    let top = top + if width > 2050 { 66 } else { 52 };
+                    let filtered = library.map(|n| self.active_filters(n)).unwrap_or_default();
+                    let none = self.status == NO_TITLES;
+                    let text = if none && !filtered.is_empty() {
+                        format!("No titles match {}.", filtered.join(", "))
                     } else {
-                        self.button(d, [l, top + 45, 140, 36], "Retry", Act::Reload, false);
+                        self.status.clone()
+                    };
+                    let ink = if self.busy || none { DIM } else { ALERT };
+                    let rows = if d.label_width(&text, 19, false) > span {
+                        2
+                    } else {
+                        1
+                    };
+                    d.paragraph([l, top, span, 25 * rows], &text, 19, ink);
+                    let top = top + 25 * rows + 14;
+                    if self.busy {
+                        let act = Act::CancelLoad;
+                        self.button(d, [l, top, 140, 40], "Cancel load", act, false);
+                        for i in 0..4 {
+                            let card = [l + i * (span / 4), top + 58, span / 4 - 14, span / 6];
+                            style::shimmer(d, card)
+                        }
+                    } else if !none {
+                        self.button(d, [l, top, 140, 40], "Try again", Act::Reload, true);
+                    } else if !filtered.is_empty() {
+                        let act = Act::Pick("clear");
+                        self.button(d, [l, top, 166, 40], "Reset filters", act, true);
+                    } else if library.is_some() {
+                        self.button(d, [l, top, 166, 40], "Refresh library", Act::Reload, false);
+                    } else if !home {
+                        let act = Act::Go(Page::Home);
+                        self.button(d, [l, top, 150, 40], "Back to Home", act, false);
+                    } else {
+                        self.button(d, [l, top, 140, 40], "Refresh", Act::Reload, false);
                     }
                 }
             }
@@ -2673,6 +2574,30 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         if self.quick || self.welcome {
             self.quick_draw(d, width, height);
+        }
+    }
+    /// A message on a page that has content, with what can be done about it.
+    unsafe fn status_bar(&mut self, d: &Brush, [x, y, w, h]: Box4) {
+        style::matte(d, [x, y, w, h], style::CONTROL_CORNER, false);
+        let problem = !self.busy && self.status != CANCELLED;
+        let retry = self.detail.as_ref().filter(|_| self.play_failed).map(pos);
+        let action = match retry {
+            _ if self.busy => Some(("Cancel", Act::CancelLoad)),
+            Some(start) => Some(("Try again", Act::Play(start))),
+            None => None,
+        };
+        let ink = if problem { ALERT } else { FG };
+        let icon = if problem { 0xe7ba } else { 0xe946 };
+        d.glyph([x + 10, y, 30, h], icon, 17, ink);
+        let room = w - 62 - if action.is_some() { 122 } else { 0 };
+        let size = if d.label_width(&self.status, 16, true) > room {
+            14
+        } else {
+            16
+        };
+        d.label([x + 46, y, room, h], &self.status, size, ink, true, false);
+        if let Some((label, act)) = action {
+            self.button(d, [x + w - 122, y + 5, 114, h - 10], label, act, false);
         }
     }
     pub unsafe fn navigation(&mut self, d: &Brush, width: i32, page: &Page) {
@@ -2750,15 +2675,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             ("Home", Act::Go(Page::Home)),
             ("Movies", browse("Movies", "Movie")),
             ("Series", browse("Series", "Series")),
-            (
-                "Favourites",
-                Act::Go(Page::Browse(
-                    "Favourites".into(),
-                    "Filters=IsFavorite&IncludeItemTypes=Movie,Series,Episode&SortBy=SortName"
-                        .into(),
-                    0,
-                )),
-            ),
+            ("Favourites", favourites()),
         ]
         .into_iter()
         .enumerate()
@@ -3191,14 +3108,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 // Centred under its picture, kept inside the strip's right edge.
                 let span = (d.label_width(&name, 15, true) + 8).min(a / 2);
                 let at = (middle - span / 2).min(x + a - pad - span);
-                d.label(
-                    [at, row + th + 6, span, 23],
-                    &name,
-                    15,
-                    FG,
-                    true,
-                    true,
-                );
+                d.label([at, row + th + 6, span, 23], &name, 15, FG, true, true);
             }
         }
     }
@@ -3354,7 +3264,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 st.motion.reset(st.scroll);
             }
             st.target = st.target.saturating_add(pixels).clamp(0, st.limit);
-            self.key_focus = None;
             if !smooth {
                 st.scroll = st.target;
                 st.motion.reset(st.scroll);
@@ -3380,7 +3289,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         self.target = self.target.saturating_add(pixels).clamp(0, self.limit);
         self.hover_started = None;
         self.art_fades.clear();
-        self.key_focus = None;
         if !smooth {
             self.scroll = self.target;
             self.scroll_motion.reset(self.scroll);
@@ -3396,7 +3304,8 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         false
     }
     pub fn animate(&mut self) -> bool {
-        let mut dirty = self.hub.fx.tick(self.busy) || self.popup_moving();
+        let mut dirty = self.hub.fx.tick(self.busy) | self.popup_moving() | self.tip_due();
+        dirty |= std::mem::take(&mut self.focus.dirty);
         if self
             .art_retry_visible
             .is_some_and(|t| t <= std::time::Instant::now())
@@ -4042,7 +3951,10 @@ fn title_page_text_stays_readable_on_any_artwork() {
             let page = quiet(style::mix(base, hue, 34), base);
             assert!(contrast(DIM, page) >= 4.5, "{hue:06x} on {base:06x}");
         }
-        assert_eq!(quiet(style::mix(base, 0x203040, 34), base), style::mix(base, 0x203040, 34));
+        assert_eq!(
+            quiet(style::mix(base, 0x203040, 34), base),
+            style::mix(base, 0x203040, 34)
+        );
         for track in [TRACK, style::mix(style::LOOKS[1].2, FG, 40)] {
             assert!(contrast(track, base) >= 3., "{track:06x} on {base:06x}");
         }
@@ -4330,26 +4242,26 @@ impl Ui {
             true,
             false,
         );
-        self.icon_button(d, [x + pw - 54, y + 10, 38, 38], 0xe711, Act::Back);
         style::optical(d, [x + 16, y + 58, pw - 32, 44], 20, false);
+        let typed = read(self.edits[3]);
+        let found = commands(&typed);
+        let runs = palette_runs(&typed);
         self.button(
             d,
             [x + 16, y + 111, pw - 32, 38],
-            "Search library",
+            &if typed.trim().is_empty() {
+                "Search library".to_owned()
+            } else {
+                format!("Search library for “{}”", typed.trim())
+            },
             Act::Search,
-            true,
+            !runs,
         );
-        for (i, (label, act)) in [
-            ("Home", Act::Go(Page::Home)),
-            ("Movies", browse("Movies", "Movie")),
-            ("Series", browse("Series", "Series")),
-            ("Settings", Act::Settings),
-            ("Server activity", Act::ServerActivity),
-            ("Refresh library", Act::Reload),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        if found.is_empty() {
+            let r = [x + 16, y + 162, pw - 32, 44];
+            d.label(r, "No command has this name.", 16, DIM, false, true);
+        }
+        for (i, (label, act)) in found.into_iter().take(6).enumerate() {
             let cw = (pw - 48) / 2;
             self.button(
                 d,
@@ -4361,10 +4273,65 @@ impl Ui {
                 ],
                 label,
                 act,
-                false,
+                runs && i == 0,
             );
         }
+        self.icon_button(d, [x + pw - 54, y + 10, 38, 38], 0xe711, Act::Back);
     }
+    /// What Enter does in the palette's text field.
+    pub unsafe fn palette_enter(&self) -> Act {
+        let typed = read(self.edits[3]);
+        match commands(&typed).into_iter().next() {
+            Some((_, act)) if palette_runs(&typed) => act,
+            _ => Act::Search,
+        }
+    }
+}
+/// Commands with a word that starts with the typed text, best match first.
+fn commands(typed: &str) -> Vec<(&'static str, Act)> {
+    let typed = typed.trim().to_lowercase();
+    let mut all = vec![
+        ("Home", Act::Go(Page::Home)),
+        ("Movies", browse("Movies", "Movie")),
+        ("Series", browse("Series", "Series")),
+        ("Settings", Act::Settings),
+        ("Server activity", Act::ServerActivity),
+        ("Refresh library", Act::Reload),
+        ("Favourites", favourites()),
+        ("Watchlist", Act::Option(2, String::new())),
+        ("Surprise me", Act::Pick("surprise")),
+        ("Cinema Mode", Act::Pick("cinema")),
+        ("Profiles", Act::Pick("profiles")),
+        ("Jellyfin Web", Act::WebHome),
+    ];
+    let starts = |s: &str| s.to_lowercase().starts_with(&typed);
+    all.retain(|(name, _)| starts(name) || name.split(' ').any(starts));
+    all.sort_by_key(|(name, _)| !starts(name));
+    all
+}
+/// Enter runs a command once three letters of its name are typed. Anything
+/// else is a search of the library.
+fn palette_runs(typed: &str) -> bool {
+    let typed = typed.trim().to_lowercase();
+    typed.chars().count() >= 3
+        && commands(&typed)
+            .first()
+            .is_some_and(|(name, _)| name.to_lowercase().starts_with(&typed))
+}
+#[test]
+fn palette_finds_commands_by_name() {
+    assert_eq!(commands("").len(), 12);
+    assert_eq!(commands("set")[0].0, "Settings");
+    assert_eq!(commands("activ")[0].0, "Server activity");
+    assert!(palette_runs("Home") && palette_runs("refresh lib"));
+    assert!(!palette_runs("se") && !palette_runs("home alone") && !palette_runs(""));
+}
+fn favourites() -> Act {
+    Act::Go(Page::Browse(
+        "Favourites".into(),
+        "Filters=IsFavorite&IncludeItemTypes=Movie,Series,Episode&SortBy=SortName".into(),
+        0,
+    ))
 }
 fn resume_text_layout(w: i32, h: i32, episode: bool, sofa: bool) -> (i32, i32) {
     let three = episode && h >= 150;

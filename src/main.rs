@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 };
 mod cache;
 mod diagnostics;
+mod focus;
 mod player;
 mod progress_sync;
 mod server;

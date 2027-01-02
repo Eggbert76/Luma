@@ -16,6 +16,8 @@ pub fn accent() -> u32 {
 pub const PANEL: u32 = 0x191f2a;
 /// Scrollbars, progress tracks and field outlines: at least 3:1 on every theme.
 pub const TRACK: u32 = 0x6b7488;
+/// Text that reports a problem.
+pub const ALERT: u32 = 0xffb491;
 pub type Box4 = [i32; 4];
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -370,6 +372,23 @@ impl Brush {
             first = end;
         }
     }
+    /// The lines that `text` needs at this width; its own line breaks stay.
+    pub unsafe fn lines(&self, text: &str, size: i32, width: i32) -> Vec<String> {
+        let mut lines = vec![];
+        for part in text.trim().lines() {
+            let mut line = String::new();
+            for word in part.split_whitespace() {
+                let next = format!("{line}{}{word}", if line.is_empty() { "" } else { " " });
+                if !line.is_empty() && self.label_width(&next, size, false) > width {
+                    lines.push(std::mem::replace(&mut line, word.to_owned()));
+                } else {
+                    line = next;
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
     pub unsafe fn label_width(&self, text: &str, size: i32, bold: bool) -> i32 {
         let dc = if self.0.is_null() {
             GetDC(null_mut())
@@ -398,6 +417,7 @@ impl Brush {
         bold: bool,
         center: bool,
     ) {
+        let c = style::ink(c);
         if self.0.is_null() && !native::compatible() {
             native::submit(fynvi_core::scene::Command::Text {
                 rect: [x, y, a, b],

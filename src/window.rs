@@ -176,6 +176,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
             }
             0
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            PostMessageW(h, WM_APP + 9, 0, 0);
+            DefWindowProcW(h, m, p, l)
+        }
+        // The command palette follows what is typed.
+        WM_COMMAND if p >> 16 == EN_CHANGE as usize => {
+            PostMessageW(h, WM_APP, 0, 0);
+            0
+        }
         WM_CTLCOLOREDIT => {
             SetTextColor(p as _, rgb(FG));
             SetBkColor(p as _, rgb(style::tone(PANEL)));
@@ -327,6 +336,8 @@ pub unsafe fn launch() {
         busy: false,
         load_cancel: None,
         key_focus: None,
+        focus: Default::default(),
+        play_failed: false,
         status: String::new(),
         mouse: (-1, -1),
         hits: vec![],
@@ -480,7 +491,7 @@ pub unsafe fn launch() {
                     && u.deck.as_ref().is_none_or(|d| d.docked)
                     && (m.wParam == 93 || m.wParam == 121 && GetKeyState(16) < 0) =>
             {
-                u.popup_at(u.mouse);
+                u.focus_menu();
             }
             WM_KEYDOWN
                 if m.wParam == 118
@@ -505,16 +516,15 @@ pub unsafe fn launch() {
                     u.web_home = None;
                     if u.settings_state.dashboard_web {
                         u.settings_state.dashboard_web = false;
-                        u.settings_state.dashboard_status =
-                            "Unable to start Jellyfin Dashboard. Check the WebView2 runtime."
-                                .into();
+                        u.settings_state.dashboard_status = WEB_MISSING.into();
                         u.hub.fx.toast("Unable to start Jellyfin dashboard.");
                     }
-                    u.status = "Unable to start Jellyfin Web. Check the WebView2 runtime.".into();
+                    u.status = WEB_MISSING.into();
                     draw = true;
                 }
             }
             WM_APP if m.hwnd == h => {}
+            code if code == WM_APP + 9 => style::apply(&u.hub.config),
             frame_clock::FRAME if m.hwnd == h => {
                 draw = IsIconic(h) == 0 && (u.animate() | std::mem::take(&mut frame_dirty));
             }
@@ -687,6 +697,7 @@ pub unsafe fn launch() {
                 ));
                 if m.message == WM_LBUTTONUP {
                     u.key_focus = None;
+                    u.focus.origin = None;
                     if GetFocus() == edits[3] {
                         SetFocus(h);
                         draw = true;
@@ -711,7 +722,8 @@ pub unsafe fn launch() {
                 u.action(Act::Back);
             }
             WM_KEYDOWN if u.quick && m.wParam == 13 && GetFocus() == edits[3] => {
-                u.action(Act::Search);
+                let act = u.palette_enter();
+                u.action(act);
             }
             WM_KEYDOWN
                 if m.wParam == 82
@@ -737,6 +749,14 @@ pub unsafe fn launch() {
             {
                 u.activate_focus();
             }
+            WM_KEYDOWN
+                if matches!(m.wParam, 37..=40)
+                    && GetFocus() == h
+                    && u.hub.pending.is_none()
+                    && (!u.activity.open || m.wParam & 1 == 0)
+                    && u.focus_key(h, m.wParam) => {}
+            // From the palette's text to the commands under it.
+            WM_KEYDOWN if u.quick && m.wParam == 40 => u.focus_step(h, false),
             WM_KEYDOWN if u.activity.open => match m.wParam {
                 27 => u.action(Act::Back),
                 116 => u.action(Act::ActivityRefresh),
@@ -754,6 +774,12 @@ pub unsafe fn launch() {
                     && u.detail.is_none() =>
             {
                 u.action(Act::Focus)
+            }
+            // A title page has no search field of its own.
+            WM_KEYDOWN
+                if m.wParam == 70 && GetKeyState(17) < 0 && u.detail.is_some() && !u.settings =>
+            {
+                u.action(Act::QuickPalette)
             }
             WM_KEYDOWN
                 if matches!(m.wParam, 37 | 39)
@@ -797,6 +823,13 @@ pub unsafe fn launch() {
             WM_KEYDOWN if m.wParam == 116 => u.action(Act::Reload),
             WM_KEYDOWN if matches!(m.wParam, 33 | 34) => {
                 draw = u.scroll_by(if m.wParam == 33 { -460 } else { 460 });
+            }
+            WM_KEYDOWN if matches!(m.wParam, 35 | 36) && GetFocus() == h => {
+                draw = u.scroll_by(if m.wParam == 36 {
+                    -1_000_000
+                } else {
+                    1_000_000
+                });
             }
             _ => {
                 drop(guard);
@@ -1126,7 +1159,7 @@ impl View {
         // the embedded video window.
         let eligible = w >= 640
             && height >= 380
-            && (self.ui.settings || self.ui.native_page())
+            && (self.ui.settings && self.ui.hub.ctx.popup.is_none() || self.ui.native_page())
             && self.ui.hub.editing.is_empty()
             && self.ui.hub.pending.is_none()
             && self.ui.hub.fx.startup.is_none()
@@ -1150,7 +1183,8 @@ impl View {
             self.native = None;
             self.native_failed = true;
         }
-        self.ui.settings_state.native_active = false;
+        // A menu over the page is no reason to report another renderer.
+        self.ui.settings_state.native_active &= self.ui.hub.ctx.popup.is_some();
         let u = &mut self.ui;
         let buf = &mut self.buffer;
         if let Some(web) = u.web_home.as_mut() {

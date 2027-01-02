@@ -18,9 +18,9 @@ Open **Settings > Integrations**. The service switches apply across profiles on 
 
 **Appearance** — Artwork accents follow the poster palette when ambient lighting is available. Reduced motion skips the poster animation and corner easing. Drag an empty area of the in-app mini-player and release to dock it. The external always-on-top window remains freely positioned.
 
-**Updates** — Download progress is shown under Updates & support. After verification, choose Install and confirm to close Fynvi. Leave Launch Fynvi selected at the end of setup to reopen it. If a check or download fails, Fynvi says why and offers Try again.
+**Updates** — Download progress is shown under Updates & help. After verification, choose Install and confirm to close Fynvi. Leave Launch Fynvi selected at the end of setup to reopen it. If a check or download fails, Fynvi says why and offers Try again.
 
-**Preview releases** — Off by default. Turn on Preview releases under Updates & support to be offered betas and release candidates as well as stable releases. Turning it off keeps the version you have until a newer stable release is published. Setup also asks before it replaces a newer version with an older one, and refuses when run silently.
+**Preview releases** — Off by default. Turn on Preview releases under Updates & help to be offered betas and release candidates as well as stable releases. Turning it off keeps the version you have until a newer stable release is published. Setup also asks before it replaces a newer version with an older one, and refuses when run silently.
 
 ## Immersion
 
@@ -81,7 +81,7 @@ Previews only play on Home. Opening a title stops its preview, and hovering over
 
 ## Version 2.6.0
 
-Open the gear to find five settings categories. Appearance offers themes, accent, artwork and motion; Playback contains previews, next-episode, GPU and controller options; Integrations holds Seerr and Discord; Connection holds your server address, proxy and Jellyfin Web; Updates & support contains update checks, the optional trusted signed update folder, repair instructions and diagnostics. Server activity, Dashboard and Sign out have separate entries in the sidebar. Dashboard verifies the current Jellyfin account's administrator permission and the embedded web dashboard may still require its own sign-in. Use the wheel or Page Up and Page Down to reveal additional controls. Changes save immediately except editable service values, which have Save and Cancel buttons.
+Open the gear to find five settings categories. Appearance offers themes, accent, artwork and motion; Playback contains previews, next-episode, GPU and controller options; Integrations holds Seerr and Discord; Connection holds your server address, proxy and Jellyfin Web; Updates & help contains update checks, the optional trusted signed update folder, repair instructions and diagnostics. Server activity, Dashboard and Sign out have separate entries in the sidebar. Dashboard verifies the current Jellyfin account's administrator permission and the embedded web dashboard may still require its own sign-in. Use the wheel or Page Up and Page Down to reveal additional controls. Changes save immediately except editable service values, which have Save and Cancel buttons.
 
 ## Version 2.5.0
 
@@ -93,7 +93,7 @@ Scroll responds immediately to wheel input, then settles smoothly. Reverse the w
 
 ## Version 2.3.0
 
-Use Test connection on the sign-in screen to check reachability. Direct connections are the default; the Windows proxy option applies to Jellyfin API requests, not necessarily video playback or the embedded dashboard. Expired saved sessions return to sign-in with the server address retained. Back, navigation and Cancel remain available when loading. Use Tab or Shift+Tab to move focus and Enter or Space to activate a focused control. Page Up and Page Down scroll. Screen-reader support is not yet complete. Updates & support can export a local diagnostic log containing only predefined event codes; no automatic upload occurs. When final playback reporting fails, Fynvi keeps the latest pending position encrypted per profile and retries on Home refresh within 24 hours only if server progress still agrees with the last reported position and the item is not marked watched. Conflicting or stale pending updates are discarded.
+Use Test connection on the sign-in screen to check reachability. Direct connections are the default; the Windows proxy option applies to Jellyfin API requests, not necessarily video playback or the embedded dashboard. Expired saved sessions return to sign-in with the server address retained. Back, navigation and Cancel remain available when loading. Use Tab or Shift+Tab to move focus and Enter or Space to activate a focused control. Page Up and Page Down scroll. Screen-reader support is not yet complete. Updates & help can export a local diagnostic log containing only predefined event codes; no automatic upload occurs. When final playback reporting fails, Fynvi keeps the latest pending position encrypted per profile and retries on Home refresh within 24 hours only if server progress still agrees with the last reported position and the item is not marked watched. Conflicting or stale pending updates are discarded.
 
 ## Version 2.2.1
 
@@ -109,7 +109,7 @@ Machine-wide Windows setup installs the playback dependencies before launch. Cho
 
 ## Version 2.1.0
 
-Standalone runtime management, negotiated playback with automatic startup fallback, and Updates & support > Check now to check the public GitHub release. Updates open the official release page only when you confirm.
+Standalone runtime management, negotiated playback with automatic startup fallback, and Updates & help > Check now to check the public GitHub release. Updates open the official release page only when you confirm.
 
 ## Version 2.0.3
 
@@ -161,7 +161,7 @@ Fynvi keeps settings, watchlist metadata, browser profiles and cached images und
 
 ## Optional automatic updates
 
-For public releases, use Updates & support > Check now. Fynvi checks GitHub without sending Jellyfin credentials. Choose Download to fetch the installer. Fynvi requires both the GitHub release SHA-256 digest and a matching detached publisher signature (`Fynvi-X.Y.Z-Setup.exe.sig`) before enabling Install, and verifies them again before launch. If either is missing or invalid, use View release to inspect the release manually. For optional signed local updates: Point Automatic update folder at an absolute local or shared directory containing Fynvi-X.Y.Z.exe and its matching Fynvi-X.Y.Z.exe.sig. At launch Fynvi checks for a newer version, verifies the detached signature against the embedded publisher public key and launches a verified local copy. Keep opening the original executable. The update folder must be accessible at startup. Clear the field to disable. This signature is specific to the updater and is separate from Windows Authenticode. The current executable has no Authenticode signature.
+For public releases, use Updates & help > Check now. Fynvi checks GitHub without sending Jellyfin credentials. Choose Download to fetch the installer. Fynvi requires both the GitHub release SHA-256 digest and a matching detached publisher signature (`Fynvi-X.Y.Z-Setup.exe.sig`) before enabling Install, and verifies them again before launch. If either is missing or invalid, use View release to inspect the release manually. For optional signed local updates: Point Automatic update folder at an absolute local or shared directory containing Fynvi-X.Y.Z.exe and its matching Fynvi-X.Y.Z.exe.sig. At launch Fynvi checks for a newer version, verifies the detached signature against the embedded publisher public key and launches a verified local copy. Keep opening the original executable. The update folder must be accessible at startup. Clear the field to disable. This signature is specific to the updater and is separate from Windows Authenticode. The current executable has no Authenticode signature.
 
 Build with stable Rust targeting x86_64-pc-windows-msvc and the Windows SDK. Use cargo build --release --locked and cargo test --release --locked. Tests need the media and web runtimes. Set LUMA_BENCH=1 to include synthetic Home scroll timing. LUMA_SIGNED_TEST can point at a matching release executable with its adjacent signature to exercise the signature checks.
 
