@@ -2,7 +2,11 @@ use super::*;
 use std::{
     fs,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 // Existing Luma installations retain their profile in place. In particular,
@@ -272,15 +276,67 @@ pub struct Hub {
     pub pending: Option<(Value, Instant)>,
     pub editing: String,
     pub serial: u64,
+    detail_cancel: Arc<AtomicBool>,
     pub hidden: bool,
+}
+/// Read the settings, which also hold the watchlist. A damaged file is set
+/// aside, never overwritten, and the copy from the last good start is used.
+fn load_config(file: &Path) -> Value {
+    let parse = |b: &[u8]| {
+        serde_json::from_slice::<Value>(b)
+            .ok()
+            .filter(Value::is_object)
+    };
+    let backup = file.with_extension("backup.json");
+    let saved = fs::read(&backup).ok();
+    let bytes = match fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!({}),
+        read => read.unwrap_or_default(),
+    };
+    if let Some(config) = parse(&bytes) {
+        if saved.as_deref() != Some(&bytes[..]) {
+            let _ = session::atomic_write(&backup, &bytes);
+        }
+        return config;
+    }
+    crate::diagnostics::event("settings_recovered");
+    let _ = fs::rename(file, file.with_extension("damaged.json"));
+    let Some((config, good)) = saved.and_then(|b| Some((parse(&b)?, b))) else {
+        return json!({});
+    };
+    let _ = session::atomic_write(file, &good);
+    config
+}
+#[test]
+fn engine_damaged_settings_are_kept_and_restored() {
+    let dir = std::env::temp_dir().join(format!("fynvi-settings-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("options.json");
+    let damaged = dir.join("options.damaged.json");
+    assert_eq!(load_config(&file), json!({}));
+    // Damaged before any good copy exists: defaults, with the original kept.
+    fs::write(&file, b"{\"watchl").unwrap();
+    assert_eq!(load_config(&file), json!({}));
+    assert_eq!(fs::read(&damaged).unwrap(), b"{\"watchl");
+    let good = json!({"watchlist":{"a":[{"Id":"1"}]}});
+    fs::write(&file, good.to_string()).unwrap();
+    assert_eq!(load_config(&file), good);
+    for bad in [&good.to_string().as_bytes()[..12], b"", b"[]"] {
+        fs::write(&file, bad).unwrap();
+        assert_eq!(load_config(&file), good);
+        assert_eq!(fs::read(&damaged).unwrap(), bad);
+        // Restored on disk too, so the next start does not fall to defaults.
+        assert_eq!(load_config(&file), good);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 impl Default for Hub {
     fn default() -> Self {
-        let mut config = fs::read(root().join("options.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(Value::is_object)
-            .unwrap_or(json!({}));
+        let mut config = if cfg!(test) {
+            json!({})
+        } else {
+            load_config(&root().join("options.json"))
+        };
         if !config["seerr"].is_string() {
             config["seerr"] = json!("");
         }
@@ -305,11 +361,18 @@ impl Default for Hub {
             pending: None,
             editing: String::new(),
             serial: 0,
+            detail_cancel: Default::default(),
             hidden: false,
         }
     }
 }
 impl Hub {
+    /// Stop the previous title page's remaining requests and ignore its result.
+    pub fn end_detail_load(&mut self) {
+        self.detail_cancel.store(true, Ordering::Release);
+        self.detail_cancel = Default::default();
+        self.serial = self.serial.wrapping_add(1);
+    }
     pub fn retain_detail(&mut self) {
         let data = self.data.take();
         if data["item"]["Id"].is_string()
@@ -403,9 +466,20 @@ fn refinement_detail_failure_is_not_empty() {
     assert!(result["episodes_error"].is_string());
     assert!(result["episodes"].is_null());
 }
+#[test]
+fn engine_leaving_a_title_cancels_its_load() {
+    let mut hub = Hub::default();
+    let (left, serial) = (hub.detail_cancel.clone(), hub.serial);
+    hub.end_detail_load();
+    assert!(left.load(Ordering::Acquire));
+    assert!(!hub.detail_cancel.load(Ordering::Acquire));
+    assert_ne!(hub.serial, serial);
+}
 impl Ui {
     pub fn show_detail(&mut self, v: Value) {
-        let Some(api) = self.api.clone() else { return };
+        let Some(mut api) = self.api.clone() else {
+            return;
+        };
         self.preview.clear();
         self.preview_manual = false;
         self.spotlight = None;
@@ -448,7 +522,8 @@ impl Ui {
         if !style::reduced() {
             self.hub.fx.transition = Some(Instant::now())
         }
-        self.hub.serial += 1;
+        self.hub.end_detail_load();
+        api.cancel = Some(self.hub.detail_cancel.clone());
         let serial = self.hub.serial;
         let tx = self.tx.clone();
         if !api.base.is_empty() {
