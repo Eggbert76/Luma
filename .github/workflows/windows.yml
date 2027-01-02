@@ -61,7 +61,7 @@ jobs:
           if ((Get-FileHash (Join-Path $app 'WebView2Loader.dll')).Hash -ne '462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF') { throw 'WebView2 loader mismatch' }
           $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0 -or (Test-Path (Join-Path $app 'Fynvi.exe')) -or (Test-Path (Join-Path $app 'libmpv-2.dll'))) { throw 'Uninstall failed' }
-          if (!(Test-Path (Join-Path $env:LOCALAPPDATA 'Fynvi\Runtime'))) { throw 'Personal data was removed' }
+          if (!(Test-Path (Join-Path $env:LOCALAPPDATA 'Fynvi Alpha\Runtime'))) { throw 'Personal data was removed' }
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
