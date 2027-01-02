@@ -184,12 +184,14 @@ pub unsafe fn image(
     });
 }
 
+/// Edges lie on whole pixels at any scaling, as they do on the processor path.
 fn rect([x, y, w, h]: Rect) -> D2D_RECT_F {
+    let snap = |v: i32| scale::px(v) as f32 / scale::factor();
     D2D_RECT_F {
-        left: x as f32,
-        top: y as f32,
-        right: (x + w) as f32,
-        bottom: (y + h) as f32,
+        left: snap(x),
+        top: snap(y),
+        right: snap(x + w),
+        bottom: snap(y + h),
     }
 }
 fn color(argb: u32) -> D2D1_COLOR_F {
@@ -219,8 +221,9 @@ fn properties(kind: D2D1_RENDER_TARGET_TYPE) -> D2D1_RENDER_TARGET_PROPERTIES {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_IGNORE,
         },
-        dpiX: 96.,
-        dpiY: 96.,
+        // Scenes are in units; the target turns them into pixels.
+        dpiX: 96. * scale::factor(),
+        dpiY: 96. * scale::factor(),
         ..Default::default()
     }
 }
@@ -362,9 +365,17 @@ impl NativeRenderer {
             }
         }
         self.target.BeginDraw();
+        // The frame is in pixels already, so it fills the target exactly.
+        let s = scale::factor();
+        let full = D2D_RECT_F {
+            left: 0.,
+            top: 0.,
+            right: size.0 as f32 / s,
+            bottom: size.1 as f32 / s,
+        };
         self.target.DrawBitmap(
             frame,
-            None,
+            Some(&full),
             1.,
             D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             None,
@@ -387,7 +398,7 @@ impl NativeRenderer {
             family,
             None,
             DWRITE_FONT_WEIGHT(match crate::paint::text_weight(key.size, key.bold) {
-                600 if key.compatible => 400,
+                600 if key.compatible && !crate::paint::real_semibold() => 400,
                 weight => weight,
             }),
             DWRITE_FONT_STYLE_NORMAL,
@@ -427,7 +438,10 @@ impl NativeRenderer {
     /// GDI finds no semibold in the Segoe UI family, so it thickens the regular
     /// weight: each letter is a pixel wider and is smeared by that pixel.
     fn thickened(key: FontKey) -> bool {
-        key.compatible && !key.icon && crate::paint::text_weight(key.size, key.bold) == 600
+        !crate::paint::real_semibold()
+            && key.compatible
+            && !key.icon
+            && crate::paint::text_weight(key.size, key.bold) == 600
     }
     /// One line as GDI sets it, with whole-pixel advances, and its indent.
     unsafe fn line(
@@ -448,7 +462,7 @@ impl NativeRenderer {
             &font,
             width as f32,
             key.size as f32 * 2.,
-            1.,
+            scale::factor(),
             None,
             false,
         )?;
@@ -477,11 +491,11 @@ impl NativeRenderer {
         self.lines.insert(name, (line.clone(), indent));
         Ok((line, indent))
     }
-    pub unsafe fn draw(&mut self, scene: &Scene) -> bool {
+    pub unsafe fn draw(&mut self, scene: &Scene, pixels: (i32, i32)) -> bool {
         if !scene.balanced() || scene.size.0 <= 0 || scene.size.1 <= 0 {
             return false;
         }
-        if !self.resize(scene.size) {
+        if !self.resize(pixels) {
             return false;
         }
         self.target.BeginDraw();
@@ -509,6 +523,31 @@ impl NativeRenderer {
                         } else {
                             self.target.FillRectangle(&r, &self.brush);
                         }
+                    }
+                    Command::Ring {
+                        rect: r,
+                        argb,
+                        radius,
+                        width,
+                    } => {
+                        self.brush.SetColor(&color(*argb));
+                        let half = *width as f32 / 2.;
+                        let mut r = rect(*r);
+                        r.left += half;
+                        r.top += half;
+                        r.right -= half;
+                        r.bottom -= half;
+                        let radius = (*radius - half).max(0.);
+                        self.target.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: radius,
+                                radiusY: radius,
+                            },
+                            &self.brush,
+                            *width as f32,
+                            None,
+                        );
                     }
                     Command::Text {
                         rect: r,
@@ -635,11 +674,16 @@ impl NativeRenderer {
                         };
                         image.used = frame;
                         let (w, h) = image.size;
-                        let exact = (r[2], r[3]) == (w, h);
+                        // Neighbours of one size may differ by a pixel in `rect`.
+                        let s = scale::factor();
+                        let mut area = rect(*r);
+                        area.right = area.left + scale::px(r[2]) as f32 / s;
+                        area.bottom = area.top + scale::px(r[3]) as f32 / s;
+                        let exact = (scale::px(r[2]), scale::px(r[3])) == (w, h);
                         if *radius <= 0. {
                             self.target.DrawBitmap(
                                 &image.bitmap,
-                                Some(&rect(*r)),
+                                Some(&area),
                                 *opacity,
                                 if exact {
                                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
@@ -658,14 +702,14 @@ impl NativeRenderer {
                         });
                         let mut place = Default::default();
                         image.brush.GetTransform(&mut place);
-                        place.M11 = r[2] as f32 / w as f32;
-                        place.M22 = r[3] as f32 / h as f32;
-                        place.M31 = r[0] as f32;
-                        place.M32 = r[1] as f32;
+                        place.M11 = (area.right - area.left) / w as f32;
+                        place.M22 = (area.bottom - area.top) / h as f32;
+                        place.M31 = area.left;
+                        place.M32 = area.top;
                         image.brush.SetTransform(&place);
                         self.target.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: rect(*r),
+                                rect: area,
                                 radiusX: *radius,
                                 radiusY: *radius,
                             },
@@ -715,9 +759,9 @@ fn texture_cache_is_bounded_and_keeps_the_current_frame() {
                     vec![0xff336699; 1 << 20]
                 });
             });
-            assert!(target.draw(&scene));
+            assert!(target.draw(&scene, scene.size));
             // The newest picture is always among those kept.
-            assert!(target.draw(&scene));
+            assert!(target.draw(&scene, scene.size));
             assert!(held().0 <= TEXTURE_BUDGET && held().0 == held().1 * bytes(size));
         }
         assert_eq!(held().1, keep);

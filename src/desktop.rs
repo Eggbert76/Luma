@@ -225,7 +225,7 @@ impl Desktop {
         }
         let (x, y) = u.mouse;
         let mut r = RECT::default();
-        GetClientRect(h, &mut r);
+        scale::client(h, &mut r);
         let mut pt = (x, y);
         if pressed & 15 != 0 {
             let (dx, dy) = match pressed & 15 {

@@ -21,6 +21,9 @@ impl Drop for Pane {
     }
 }
 impl Pane {
+    pub(super) fn rescaled(&mut self) {
+        self.rect = [0; 4];
+    }
     pub(super) unsafe fn hide(&self) {
         if !self.window.is_null() {
             ShowWindow(self.window, SW_HIDE);
@@ -49,6 +52,7 @@ impl Pane {
         // Preserve fully opaque ink over a light, transparent scrim. The
         // RGB pixels were drawn over black, so they are already premultiplied.
         if !self.fallback && !self.solid {
+            let (a, b) = (scale::px(a), scale::px(b));
             for yy in 0..b {
                 let edge = ((yy - b / 2).abs() as f32 / (b / 2).max(1) as f32).min(1.);
                 let shade = (92. + 90. * edge * edge) as u32;
@@ -60,6 +64,7 @@ impl Pane {
             }
         }
         if self.solid {
+            let (a, b) = (scale::px(a), scale::px(b));
             for yy in 0..b {
                 for pixel in surface.row(yy, a) {
                     *pixel |= 0xff000000;
@@ -100,13 +105,13 @@ impl Pane {
         if !self.window.is_null() {
             SetWindowLongPtrW(self.window, GWLP_USERDATA, surface.dc as isize);
             if self.rect != rect {
-                let region = CreateRoundRectRgn(0, 0, a + 1, b + 1, 12, 12);
+                let region = scale::window_region(a, b, 12);
                 if SetWindowRgn(self.window, region, 0) == 0 {
                     DeleteObject(region);
                 }
                 self.rect = rect;
             }
-            SetWindowPos(
+            scale::place(
                 self.window,
                 HWND_TOP,
                 x,
@@ -116,26 +121,13 @@ impl Pane {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if self.layered && !self.fallback {
-                let size = SIZE { cx: a, cy: b };
-                let src = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
                     SourceConstantAlpha: alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-                if UpdateLayeredWindow(
-                    self.window,
-                    dc,
-                    null(),
-                    &size,
-                    surface.dc,
-                    &src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                ) == 0
-                {
+                if !scale::layer(self.window, surface.dc, (a, b), &blend) {
                     self.fallback = true;
                 }
             }
@@ -149,7 +141,7 @@ impl Pane {
                     );
                 }
                 let out = GetDC(self.window);
-                BitBlt(out, 0, 0, a, b, surface.dc, 0, 0, SRCCOPY);
+                scale::blit(out, 0, 0, a, b, surface.dc, 0, 0, SRCCOPY);
                 ReleaseDC(self.window, out);
             }
         }
@@ -175,6 +167,9 @@ impl Drop for FloatingHeader {
     }
 }
 impl FloatingHeader {
+    pub(super) fn rescaled(&mut self) {
+        self.key = None;
+    }
     pub(super) unsafe fn hide(&mut self) {
         if !self.window.is_null() && GetWindowLongW(self.window, GWL_STYLE) as u32 & WS_VISIBLE != 0
         {
@@ -185,7 +180,7 @@ impl FloatingHeader {
     pub(super) unsafe fn raise(&self) {
         if !self.window.is_null() && GetWindowLongW(self.window, GWL_STYLE) as u32 & WS_VISIBLE != 0
         {
-            SetWindowPos(
+            scale::place(
                 self.window,
                 HWND_TOP,
                 0,
@@ -241,7 +236,7 @@ impl FloatingHeader {
             // The header always stays above the video and pause plate, but never takes input.
             let hidden = GetWindowLongW(self.window, GWL_STYLE) as u32 & WS_VISIBLE == 0;
             if hidden || changed {
-                SetWindowPos(
+                scale::place(
                     self.window,
                     HWND_TOP,
                     rect[0],
@@ -253,26 +248,13 @@ impl FloatingHeader {
             }
             if changed || self.alpha != alpha {
                 if !self.fallback {
-                    let size = SIZE { cx: a, cy: height };
-                    let src = POINT { x: 0, y: 0 };
                     let blend = BLENDFUNCTION {
                         BlendOp: AC_SRC_OVER as u8,
                         BlendFlags: 0,
                         SourceConstantAlpha: alpha,
                         AlphaFormat: AC_SRC_ALPHA as u8,
                     };
-                    if UpdateLayeredWindow(
-                        self.window,
-                        dc,
-                        null(),
-                        &size,
-                        surface.dc,
-                        &src,
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    ) == 0
-                    {
+                    if !scale::layer(self.window, surface.dc, (a, height), &blend) {
                         self.fallback = true;
                     }
                 }
@@ -281,7 +263,7 @@ impl FloatingHeader {
                     SetWindowLongPtrW(self.window, GWLP_USERDATA, surface.dc as isize);
                     SetLayeredWindowAttributes(self.window, 0, alpha, LWA_COLORKEY | LWA_ALPHA);
                     let out = GetDC(self.window);
-                    BitBlt(out, 0, 0, a, height, surface.dc, 0, 0, SRCCOPY);
+                    scale::blit(out, 0, 0, a, height, surface.dc, 0, 0, SRCCOPY);
                     ReleaseDC(self.window, out);
                 }
                 self.alpha = alpha;
@@ -310,11 +292,15 @@ unsafe fn paint_header(
         d.label([67, 39, width - 82, 28], sub, 16, 0xffffff, false, false);
     }
     GdiFlush();
-    let w = width as usize;
-    let h = H as usize;
+    let (w, h) = (scale::px(width) as usize, scale::px(H) as usize);
+    let (text, second, arrow) = (
+        scale::px(67) as usize,
+        scale::px(39) as usize,
+        scale::px(58) as usize,
+    );
     let mut mask = vec![0u32; w * h];
     for y in 0..h {
-        for (x, &p) in surface.row(y as i32, width).iter().enumerate() {
+        for (x, &p) in surface.row(y as i32, w as i32).iter().enumerate() {
             mask[y * w + x] = (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)) / 3;
         }
     }
@@ -329,7 +315,7 @@ unsafe fn paint_header(
         }
     }
     for y in 0..h {
-        let row = surface.row(y as i32, width);
+        let row = surface.row(y as i32, w as i32);
         for x in 0..w {
             let coverage = mask[y * w + x];
             let blur = (y.saturating_sub(3)..=(y + 3).min(h - 1))
@@ -338,12 +324,12 @@ unsafe fn paint_header(
                 / 7;
             let shadow = (blur * 2).min(210);
             let alpha = coverage + (255 - coverage) * shadow / 255;
-            let ink = if !sub.is_empty() && y >= 39 && x >= 67 {
+            let ink = if !sub.is_empty() && y >= second && x >= text {
                 coverage * 235 / 255
             } else {
                 coverage
             };
-            let tint = if hot && x < 58 { accent() } else { 0xffffff };
+            let tint = if hot && x < arrow { accent() } else { 0xffffff };
             let r = ink * ((tint >> 16) & 255) / 255;
             let g = ink * ((tint >> 8) & 255) / 255;
             let b = ink * (tint & 255) / 255;
@@ -627,7 +613,7 @@ impl Deck {
         self.dock_ui.grab = None;
         if let Some((left, top)) = self.dock_ui.dragged.take() {
             let mut rc = RECT::default();
-            GetClientRect(GetParent(self.host), &mut rc);
+            scale::client(GetParent(self.host), &mut rc);
             self.dock_ui.corner = (
                 left * 2 + self.dock_rect[2] < rc.right,
                 top * 2 + self.dock_rect[3] < rc.bottom,
@@ -668,7 +654,6 @@ impl Deck {
         if IsIconic(parent) != 0 {
             return;
         }
-        let mut pt = POINT::default();
         if self.dock_captured() && GetCapture() != parent {
             self.dock_ui.grab = None;
             self.dock_ui.dragged = None;
@@ -676,16 +661,16 @@ impl Deck {
             self.dock_ui.pressing = false;
             self.dock_ui.seek_x = None;
         }
-        if GetCursorPos(&mut pt) != 0 && ScreenToClient(parent, &mut pt) != 0 {
-            if self.dock_contains((pt.x, pt.y)) || self.dock_captured() {
-                self.dock_point((pt.x, pt.y));
+        if let Some(pt) = scale::cursor(parent) {
+            if self.dock_contains(pt) || self.dock_captured() {
+                self.dock_point(pt);
             } else {
                 self.dock_ui.pointer = None;
             }
         }
         if self.docked && (self.dock_ui.dragged.is_some() || self.dock_ui.snap.is_some()) {
             let mut rc = RECT::default();
-            GetClientRect(parent, &mut rc);
+            scale::client(parent, &mut rc);
             self.draw_docked(parent, rc.right, rc.bottom);
         } else {
             self.paint_dock(parent);
@@ -720,7 +705,7 @@ impl Deck {
         if self.dock_rect != r || self.video_size == (0, 0) {
             let [x, y, w, h] = r;
             let resized = self.dock_rect[2..] != r[2..] || self.video_size == (0, 0);
-            if SetWindowPos(
+            if scale::place(
                 self.host,
                 HWND_TOP,
                 x,
@@ -734,7 +719,7 @@ impl Deck {
             }
             // A window region moves with its host. Replacing it mid-drag forces a background erase.
             if self.docked && resized {
-                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, 18, 18);
+                let region = scale::window_region(w, h, 18);
                 if SetWindowRgn(self.host, region, 1) == 0 {
                     DeleteObject(region);
                 }

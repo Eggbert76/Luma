@@ -274,15 +274,20 @@ impl Ui {
             self.action(Act::Go(Page::Browse(name, String::new(), 0)))
         }
     }
-    pub(crate) unsafe fn filters(&mut self, d: &Brush, x: i32, y: i32, width: i32, name: &str) {
+    /// The filters that hide titles. Order and layout hide nothing.
+    pub(crate) fn active_filters(&self, name: &str) -> Vec<String> {
         let c = &self.hub.config["library"][name];
-        let count = FIELDS
+        FIELDS
             .iter()
-            .filter(|&&(key, _, default)| {
+            .filter(|(key, ..)| !matches!(*key, "sort" | "view"))
+            .filter_map(|&(key, label, default)| {
                 let v = txt(c, key);
-                !v.is_empty() && v != default
+                (!v.is_empty() && v != default).then(|| format!("{label}: {v}"))
             })
-            .count();
+            .collect()
+    }
+    pub(crate) unsafe fn filters(&mut self, d: &Brush, x: i32, y: i32, width: i32, name: &str) {
+        let count = self.active_filters(name).len();
         let right = x + width;
         let w = if count == 0 { 112 } else { 142 };
         let r = [right - w, y + 3, w, 36];

@@ -23,6 +23,13 @@ pub enum Command {
         argb: u32,
         radius: f32,
     },
+    /// An outline of `width` pixels drawn inside `rect`.
+    Ring {
+        rect: Rect,
+        argb: u32,
+        radius: f32,
+        width: i32,
+    },
     Text {
         rect: Rect,
         text: String,
@@ -95,6 +102,7 @@ impl Scene {
             }
             Command::Glass { rect, .. }
             | Command::Fill { rect, .. }
+            | Command::Ring { rect, .. }
             | Command::Text { rect, .. }
             | Command::Gradient { rect, .. }
             | Command::Image { rect, .. } => {

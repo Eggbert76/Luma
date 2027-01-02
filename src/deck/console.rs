@@ -168,8 +168,8 @@ pub(super) unsafe extern "system" fn pane_proc(h: HWND, m: u32, p: usize, l: isi
             let mem = GetWindowLongPtrW(h, GWLP_USERDATA) as HDC;
             if !mem.is_null() {
                 let mut r = RECT::default();
-                GetClientRect(h, &mut r);
-                BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+                scale::client(h, &mut r);
+                scale::blit(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
             }
             EndPaint(h, &ps);
             0
@@ -182,8 +182,8 @@ pub(super) const SUB: usize = 1002;
 unsafe fn frame_hash(surface: &mut window::Surface, a: i32, b: i32) -> u64 {
     GdiFlush();
     let mut hash = 0xcbf29ce484222325u64;
-    for y in 0..b {
-        for pixel in surface.row(y, a) {
+    for y in 0..scale::px(b) {
+        for pixel in surface.row(y, scale::px(a)) {
             hash = (hash ^ (*pixel & 0xffffff) as u64).wrapping_mul(0x100000001b3);
         }
     }
@@ -645,12 +645,13 @@ impl Deck {
 unsafe fn rail(d: &Brush, x: i32, y: i32, w: i32, p: f64, hot: bool) {
     let h = if hot { 7 } else { 5 };
     let fill = (p * w as f64).round() as i32;
-    d.panel([x, y - h / 2, w, h], 0x343d4e, h);
+    d.panel([x, y - h / 2, w, h], TRACK, h);
     if fill > 0 {
         d.panel([x, y - h / 2, fill, h], accent(), h);
     }
     if hot {
-        d.panel([x + fill - 10, y - 10, 20, 20], 0x223641, 20);
+        let halo = style::mix(style::palette().2, accent(), 20);
+        d.panel([x + fill - 10, y - 10, 20, 20], halo, 20);
     }
     let r = if hot { 7 } else { 5 };
     d.panel(
@@ -658,6 +659,14 @@ unsafe fn rail(d: &Brush, x: i32, y: i32, w: i32, p: f64, hot: bool) {
         if hot { FG } else { accent() },
         2 * r,
     );
+}
+impl Console {
+    pub(super) fn rescaled(&mut self) {
+        self.presented = None;
+        self.sheet_presented = None;
+        self.bar_rect = [0; 4];
+        self.sheet_rect = [0; 4];
+    }
 }
 impl Deck {
     unsafe fn draw_panel(&mut self, parent: HWND, dc: HDC) {
@@ -683,6 +692,8 @@ impl Deck {
         let m = (self.pointer.0 - x, self.pointer.1 - y);
         d.panel([0, 0, a, b], style::palette().1, 0);
         style::frosted_sheet(&d, [1, 1, a - 2, b - 2], style::GLASS_CORNER);
+        let (_, page, sheet, ..) = style::palette();
+        let lit = style::mix(sheet, FG, 12);
         let half = (a - 60) / 3;
         for (i, name) in ["Audio", "Subtitles", "Tools"].iter().enumerate() {
             let active = if self.console.tools {
@@ -692,7 +703,7 @@ impl Deck {
             };
             let r = [12 + i as i32 * half, 12, half - 4, 38];
             if active || inside(r, m) {
-                d.panel(r, if active { accent() } else { 0x252e40 }, 36)
+                d.panel(r, if active { accent() } else { lit }, 36)
             }
             d.label(
                 r,
@@ -713,7 +724,7 @@ impl Deck {
                 DIM
             },
         );
-        d.panel([16, 60, a - 32, 1], 0x2b3241, 0);
+        d.panel([16, 60, a - 32, 1], style::mix(sheet, FG, 12), 0);
         if choices.is_empty() {
             d.label(
                 [10, 64, a - 20, rh],
@@ -739,7 +750,7 @@ impl Deck {
                 inside(r, m)
             };
             if hot || selected {
-                d.panel(r, if hot { 0x252e40 } else { 0x1b2331 }, 15)
+                d.panel(r, if hot { lit } else { style::mix(sheet, FG, 6) }, 15)
             }
             let cy = top + rh / 2;
             if self.console.tools {
@@ -761,12 +772,8 @@ impl Deck {
                 d.panel([22, cy - 11, 22, 22], accent(), 22);
                 d.glyph([22, cy - 11, 22, 22], 0xe73e, 13, BG);
             } else {
-                d.panel([25, cy - 8, 16, 16], 0x4c566b, 16);
-                d.panel(
-                    [27, cy - 6, 12, 12],
-                    if hot { 0x252e40 } else { 0x10151f },
-                    12,
-                );
+                d.panel([25, cy - 8, 16, 16], TRACK, 16);
+                d.panel([27, cy - 6, 12, 12], if hot { lit } else { page }, 12);
             }
             d.label(
                 [57, cy - 21, a - 82, 23],
@@ -830,9 +837,9 @@ impl Deck {
         }
         SetWindowLongPtrW(o, GWLP_USERDATA, mem as isize);
         let mut r = RECT::default();
-        GetClientRect(o, &mut r);
+        scale::client(o, &mut r);
         if r.right != a || r.bottom != b {
-            let region = CreateRoundRectRgn(0, 0, a + 1, b + 1, 28, 28);
+            let region = scale::window_region(a, b, 28);
             if SetWindowRgn(o, region, 0) == 0 {
                 DeleteObject(region);
             }
@@ -840,7 +847,7 @@ impl Deck {
         let rect = [x, y, a, b];
         let hidden = GetWindowLongW(o, GWL_STYLE) as u32 & WS_VISIBLE == 0;
         if hidden || self.console.sheet_rect != rect {
-            SetWindowPos(
+            scale::place(
                 o,
                 HWND_TOP,
                 x,
@@ -854,7 +861,7 @@ impl Deck {
         let hash = frame_hash(self.console.sheet.as_mut().unwrap(), a, b);
         if hidden || self.console.sheet_presented != Some(hash) {
             let out = GetDC(o);
-            BitBlt(out, 0, 0, a, b, mem, 0, 0, SRCCOPY);
+            scale::blit(out, 0, 0, a, b, mem, 0, 0, SRCCOPY);
             ReleaseDC(o, out);
             self.console.sheet_presented = Some(hash);
         }
@@ -871,7 +878,25 @@ impl Deck {
         let video_height = b;
         if self.video_size != (a, video_height) {
             self.video_size = (a, video_height);
-            MoveWindow(self.host, 0, 0, a, video_height, 1);
+            // Cover the window to the last pixel, so footage is never rescaled.
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            let fit = |units: i32, edge: i32| {
+                let v = scale::px(units);
+                if (v - edge).abs() <= 4 {
+                    edge
+                } else {
+                    v
+                }
+            };
+            MoveWindow(
+                self.host,
+                0,
+                0,
+                fit(a, r.right),
+                fit(video_height, r.bottom),
+                1,
+            );
         }
         let pause_was_visible = !self.pause.layer.is_null()
             && GetWindowLongW(self.pause.layer, GWL_STYLE) as u32 & WS_VISIBLE != 0;
@@ -989,21 +1014,30 @@ impl Deck {
             };
             self.button(&d, r, key, hot, active);
             if hot {
-                hint = Some(match key {
-                    81 => "Back",
-                    32 if self.paused => "Play",
-                    32 => "Pause",
-                    37 => "Back 10 seconds",
-                    39 => "Forward 10 seconds",
-                    70 => "Fullscreen   F",
-                    80 => "Mini player   P",
-                    73 => "Playback stats   I",
-                    77 if muted => "Unmute   M",
-                    77 => "Mute   M",
-                    SUB => "Subtitles   J",
-                    _ => "Audio   A",
-                });
+                hint = Some((
+                    r,
+                    match key {
+                        81 => "Back",
+                        32 if self.paused => "Play",
+                        32 => "Pause",
+                        37 => "Back 10 seconds",
+                        39 => "Forward 10 seconds",
+                        70 => "Fullscreen   F",
+                        80 => "Mini player   P",
+                        73 => "Playback stats   I",
+                        77 if muted => "Unmute   M",
+                        77 => "Mute   M",
+                        SUB => "Subtitles   J",
+                        _ => "Audio   A",
+                    },
+                ));
             }
+        }
+        // The name of a button stands over it, between the button and the rail.
+        if let Some((r, name)) = hint.filter(|_| !mini) {
+            let w = d.label_width(name, 13, true) + 8;
+            let x = (r[0] + r[2] / 2 - w / 2).clamp(8, (a - w - 8).max(8));
+            d.label([x, 19, w, 18], name, 13, accent(), true, true);
         }
         if !mini {
             let start = 22;
@@ -1024,7 +1058,7 @@ impl Deck {
             } else if self.controls.info {
                 &self.controls.stats
             } else {
-                hint.unwrap_or(&context)
+                &context
             };
             let mut end = l.center - 90;
             if let Some((kind, _)) = self.segment() {
@@ -1038,11 +1072,7 @@ impl Deck {
                     [start, 33, end - start, 26],
                     text,
                     16,
-                    if hovering || hint.is_some() {
-                        accent()
-                    } else {
-                        FG
-                    },
+                    if hovering { accent() } else { FG },
                     true,
                     false,
                 );
@@ -1067,7 +1097,7 @@ impl Deck {
                         false,
                         false,
                     );
-                    d.panel([start + span, 64, 1, 14], 0x566071, 0);
+                    d.panel([start + span, 64, 1, 14], TRACK, 0);
                     d.label(
                         [start + span + 14, 60, width - span - 14, 21],
                         &format!("Finishes at {at}"),
@@ -1093,8 +1123,8 @@ impl Deck {
         if mini && !changing {
             let caption = if hovering {
                 format!("Seek to {}", clock(time))
-            } else if let Some(hint) = hint {
-                hint.to_owned()
+            } else if let Some((_, name)) = hint {
+                name.to_owned()
             } else {
                 format!("{} / {}", clock(self.pos), clock(self.duration))
             };
@@ -1144,7 +1174,7 @@ impl Deck {
             let rect = [x, top, a, BAR];
             let size_changed = self.console.bar_rect[2..] != rect[2..];
             if hidden || self.console.bar_rect != rect || pause_raised {
-                SetWindowPos(
+                scale::place(
                     g,
                     HWND_TOP,
                     x,
@@ -1165,30 +1195,33 @@ impl Deck {
                 // Keep type and accent controls solid over bright footage. Give the
                 // smoked glass a fine stationary grain, with more light at the rim.
                 let mut seed = 71u32;
-                for y in 0..BAR {
-                    let base = glass::optical_video_alpha(y, BAR);
+                // Pixels from here on, not units.
+                let (wide, tall) = (scale::px(a), scale::px(BAR));
+                let (centre, disc) = (scale::px(l.center), scale::px(23));
+                let (middle, r) = (scale::px(58), scale::px(20));
+                for y in 0..tall {
+                    let base = glass::optical_video_alpha(y, tall);
                     for (x, pixel) in self
                         .console
                         .bar
                         .as_mut()
                         .unwrap()
-                        .row(y, a)
+                        .row(y, wide)
                         .iter_mut()
                         .enumerate()
                     {
                         let px = x as i32;
-                        let r = 20;
                         let dx = if px < r {
                             r - px
-                        } else if px >= a - r {
-                            px - (a - r - 1)
+                        } else if px >= wide - r {
+                            px - (wide - r - 1)
                         } else {
                             0
                         };
                         let dy = if y < r {
                             r - y
-                        } else if y >= BAR - r {
-                            y - (BAR - r - 1)
+                        } else if y >= tall - r {
+                            y - (tall - r - 1)
                         } else {
                             0
                         };
@@ -1197,7 +1230,7 @@ impl Deck {
                             *pixel = 0;
                             continue;
                         }
-                        if (x as i32 - l.center).pow(2) + (y - 58).pow(2) < 23 * 23 {
+                        if (px - centre).pow(2) + (y - middle).pow(2) < disc * disc {
                             *pixel |= 0xff000000;
                             continue;
                         }
@@ -1227,18 +1260,7 @@ impl Deck {
                     SourceConstantAlpha: 255,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-                if UpdateLayeredWindow(
-                    g,
-                    null_mut(),
-                    null(),
-                    &SIZE { cx: a, cy: BAR },
-                    mem,
-                    &POINT::default(),
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                ) == 0
-                {
+                if !scale::layer(g, mem, (a, BAR), &blend) {
                     self.console.layered = false;
                     SetWindowLongW(g, GWL_EXSTYLE, WS_EX_NOACTIVATE as i32);
                 }
@@ -1249,7 +1271,7 @@ impl Deck {
                 }
             }
             if !self.console.layered && (size_changed || hidden) {
-                let region = CreateRoundRectRgn(0, 0, a + 1, BAR + 1, 40, 40);
+                let region = scale::window_region(a, BAR, 40);
                 if SetWindowRgn(g, region, 0) == 0 {
                     DeleteObject(region);
                 }
@@ -1257,7 +1279,7 @@ impl Deck {
             if !self.console.layered && (needs_update || hidden) {
                 SetWindowLongPtrW(g, GWLP_USERDATA, mem as isize);
                 let dst = GetDC(g);
-                BitBlt(dst, 0, 0, a, BAR, mem, 0, 0, SRCCOPY);
+                scale::blit(dst, 0, 0, a, BAR, mem, 0, 0, SRCCOPY);
                 ReleaseDC(g, dst);
                 self.console.presented = Some((a, hash));
             }
@@ -1265,7 +1287,7 @@ impl Deck {
                 ShowWindow(g, SW_SHOWNOACTIVATE);
             }
         } else {
-            BitBlt(dc, 0, top, a, BAR, mem, 0, 0, SRCCOPY);
+            scale::blit(dc, 0, top, a, BAR, mem, 0, 0, SRCCOPY);
         }
         if hovering && self.console.panel.is_none() && rise > 0 && top > 170 {
             let mut pane = std::mem::take(&mut self.controls.preview);
@@ -1298,7 +1320,7 @@ impl Deck {
         }
         self.draw_panel(h, dc);
         if pause_raised && self.console.panel.is_some() && !self.console.overlay.is_null() {
-            SetWindowPos(
+            scale::place(
                 self.console.overlay,
                 HWND_TOP,
                 0,
@@ -1583,6 +1605,24 @@ mod tests {
             assert_eq!(port.commands.try_recv().unwrap(), "set pause yes");
             d.choose(5);
             assert_eq!(port.commands.try_recv().unwrap(), "seek 12 absolute");
+            // At 150% the same targets sit in windows half as large again.
+            scale::set(144);
+            d.rescaled();
+            d.draw(h, 1180, 720);
+            let bar = d.console.bar_rect;
+            assert_eq!(bar[2..], [console_width(1180), BAR]);
+            GetClientRect(d.console.glass, &mut video);
+            assert_eq!(
+                (video.right, video.bottom),
+                (scale::px(bar[2]), scale::px(BAR))
+            );
+            GetClientRect(d.host, &mut video);
+            assert_eq!((video.right, video.bottom), (1770, 1080));
+            if std::env::var_os("LUMA_PREVIEW").is_some() {
+                let mem = d.console.bar.as_ref().unwrap().dc;
+                crate::check::dump(mem, scale::px(bar[2]), scale::px(BAR), "play150");
+            }
+            scale::set(96);
             d.finish();
             DestroyWindow(h);
             windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(token);

@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 };
 mod cache;
 mod diagnostics;
+mod focus;
 mod player;
 mod progress_sync;
 mod server;
@@ -30,7 +31,9 @@ mod ui;
 use ui::*;
 mod frame_clock;
 mod native;
+mod reader;
 mod runtime;
+mod scale;
 mod update;
 mod window;
 fn main() {

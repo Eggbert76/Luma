@@ -4,6 +4,12 @@
 
 - Update serde_json and serde to fix three published security advisories, including a stack overflow when parsing untrusted server responses.
 - Check dependencies against the RustSec advisory database on every change and daily. Clippy warnings now fail the build.
+- Follow Windows display scaling on each screen. Fynvi, its player controls and its text grow with the setting and stay sharp.
+- Use the whole interface from the keyboard: arrow keys move between cards and scroll the page, the Menu key opens a card's actions, and Back returns to the card you came from. The focus outline follows each control's shape.
+- Begin screen reader support. Buttons, cards, menus and messages in the browsing screens have names and can be pressed. The player is not covered yet.
+- Follow the Windows settings for animation, transparency and high contrast until Fynvi's own are changed.
+- Keep text and controls readable over bright artwork, and make scrollbars, switches and field outlines easier to see.
+- Name icon buttons after a short pause, find commands with Ctrl+K, choose Row order and Subtitle language from a menu, and explain problems in plain words.
 
 ## 4.4.0 - Refinement
 
