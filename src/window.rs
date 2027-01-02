@@ -426,7 +426,7 @@ pub unsafe fn launch() {
                 continue;
             }
             if m.message == WM_MOUSEMOVE && (over || u.mouse.0 >= r.right - 120 && u.mouse.1 < 32) {
-                if guard.native.is_some() {
+                if guard.buffer.rendered == (0, 0) {
                     InvalidateRect(h, null(), 0);
                 } else {
                     let dc = GetDC(h);
@@ -997,7 +997,41 @@ struct View {
     native_failed: bool,
 }
 impl View {
-    unsafe fn gpu(&mut self, h: HWND, mut rows: i32) -> bool {
+    unsafe fn renderer(
+        &mut self,
+        h: HWND,
+        size: (i32, i32),
+    ) -> Option<&mut native::NativeRenderer> {
+        if self.native.is_none() {
+            self.native = native::NativeRenderer::new(h, size).ok();
+        }
+        self.native.as_mut()
+    }
+    /// Draw Settings, a library grid or a title page with Direct2D.
+    unsafe fn draw_native(&mut self, h: HWND, w: i32, height: i32) -> bool {
+        if self.renderer(h, (w, height)).is_none() {
+            return false;
+        }
+        let u = &mut self.ui;
+        u.settings_state.native_active = true;
+        let settings = u.settings;
+        let page = || {
+            let brush = Brush::native();
+            u.render(&brush, w, height);
+            if u.past_end() {
+                u.render(&brush, w, height);
+            }
+            u.draw_focus(&brush, w, height);
+            caption(h, null_mut(), w);
+        };
+        let scene = if settings {
+            native::record(w, height, page)
+        } else {
+            native::record_compatible(w, height, page)
+        };
+        self.native.as_mut().is_some_and(|r| r.draw(&scene))
+    }
+    unsafe fn gpu(&mut self, h: HWND, rows: i32) -> bool {
         let size = self.buffer.rendered;
         if !self.ui.hub.enabled("gpu")
             || self.desktop.failed
@@ -1007,19 +1041,15 @@ impl View {
             || self.ui.api.is_none()
             || self.ui.edits.iter().any(|e| IsWindowVisible(*e) != 0)
         {
-            self.desktop.gpu = None;
+            self.native = None;
             return false;
         }
-        if self.desktop.gpu.as_ref().is_none_or(|g| g.size != size) {
-            self.desktop.gpu = None;
-            self.desktop.gpu = desktop::Gpu::new(h, size).ok();
-            rows = size.1;
-        }
-        let ok = self.desktop.gpu.as_ref().is_some_and(|g| {
-            g.display(self.buffer.bits, (self.buffer.capacity.0 * 4) as u32, rows)
-        });
+        let (bits, pitch) = (self.buffer.bits, (self.buffer.capacity.0 * 4) as u32);
+        let ok = self
+            .renderer(h, size)
+            .is_some_and(|r| r.display(size, bits, pitch, rows));
         if !ok {
-            self.desktop.gpu = None;
+            self.native = None;
             self.desktop.failed = true;
         }
         ok
@@ -1090,12 +1120,12 @@ impl View {
         if w <= 0 || height <= 0 || IsIconic(h) != 0 || dc.is_null() {
             return;
         }
-        // Settings is the first migrated screen. Never draw across native
-        // edit controls, WebView2 or the embedded video window.
-        let eligible = !cfg!(test)
-            && w >= 640
+        // Home and everything that samples the picture behind it stay on the
+        // processor path. Never draw across native edit controls, WebView2 or
+        // the embedded video window.
+        let eligible = w >= 640
             && height >= 380
-            && self.ui.settings
+            && (self.ui.settings || self.ui.native_page())
             && self.ui.hub.editing.is_empty()
             && self.ui.hub.pending.is_none()
             && self.ui.hub.fx.startup.is_none()
@@ -1104,37 +1134,20 @@ impl View {
             && self.ui.deck.is_none()
             && !RESIZING.get()
             && self.ui.hub.enabled("gpu");
-        if eligible && !self.native_failed {
-            self.desktop.gpu = None;
-            if self.native.is_none() {
-                self.native = native::NativeRenderer::new(h, (w, height)).ok();
-            }
-            if let Some(renderer) = self.native.as_mut() {
-                self.ui.settings_state.native_active = true;
-                let u = &mut self.ui;
-                let scene = native::record(w, height, || {
-                    let brush = Brush::native();
-                    u.render(&brush, w, height);
-                    u.draw_focus(&brush, w, height);
-                    caption(h, null_mut(), w);
-                });
-                if renderer.draw(&scene) {
-                    if u.spotlight.is_none() && u.preview.selected() {
-                        u.preview.clear();
-                    }
-                    self.buffer.rendered = (0, 0);
-                    return;
+        if !eligible {
+            self.native_failed = false;
+        } else if !self.native_failed {
+            if self.draw_native(h, w, height) {
+                if self.ui.spotlight.is_none() && self.ui.preview.selected() {
+                    self.ui.preview.clear();
                 }
+                self.buffer.rendered = (0, 0);
+                return;
             }
             // EndDraw/device loss: immediately fall back to the proven path,
-            // and retry on the next visit rather than looping on failure.
+            // and retry on a later screen rather than looping on failure.
+            self.native = None;
             self.native_failed = true;
-        }
-        if self.native.take().is_some() {
-            self.buffer.rendered = (0, 0);
-        }
-        if !self.ui.settings || !self.ui.hub.enabled("gpu") {
-            self.native_failed = false;
         }
         self.ui.settings_state.native_active = false;
         let u = &mut self.ui;
@@ -1159,9 +1172,7 @@ impl View {
             if u.spotlight.is_none() && u.preview.selected() {
                 u.preview.clear()
             }
-            if !u.busy && u.scroll > u.limit {
-                u.scroll = u.limit;
-                u.target = u.scroll;
+            if u.past_end() {
                 u.render(&Brush(buf.dc), w, height);
                 if u.spotlight.is_none() && u.preview.selected() {
                     u.preview.clear()

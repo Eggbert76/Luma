@@ -139,6 +139,25 @@ impl Brush {
             saved
         }
     }
+    /// Cut a card or portrait to its rounded outline until `unclip`.
+    pub unsafe fn round_clip(&self, [x, y, w, h]: Box4, corner: i32) -> i32 {
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::PushRound(
+                [x, y, w, h],
+                corner as f32 / 2.,
+            ));
+            return 0;
+        }
+        let saved = SaveDC(self.0);
+        let region = if corner >= w.min(h) {
+            CreateEllipticRgn(x, y, x + w, y + h)
+        } else {
+            CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, corner, corner)
+        };
+        SelectClipRgn(self.0, region);
+        DeleteObject(region);
+        saved
+    }
     pub unsafe fn unclip(&self, saved: i32) {
         if self.0.is_null() {
             native::submit(fynvi_core::scene::Command::PopClip);
@@ -197,8 +216,10 @@ impl Brush {
             return;
         }
         if self.0.is_null() {
+            // GDI fills square panels one pixel further right and down.
+            let edge = (r == 0 && native::compatible()) as i32;
             native::submit(fynvi_core::scene::Command::Fill {
-                rect: [x, y, a, b],
+                rect: [x, y, a + edge, b + edge],
                 argb: 0xff000000 | style::tone(c),
                 radius: r.clamp(0, a.min(b)) as f32 / 2.,
             });
@@ -289,7 +310,7 @@ impl Brush {
         bold: bool,
         center: bool,
     ) {
-        if self.0.is_null() {
+        if self.0.is_null() && !native::compatible() {
             native::submit(fynvi_core::scene::Command::Text {
                 rect: [x, y, a, b],
                 text: s.to_owned(),
@@ -301,34 +322,64 @@ impl Brush {
             });
             return;
         }
-        if !visible(self.0, [x, y, a, b]) {
+        let native = self.0.is_null();
+        if native && !native::visible([x, y, a, b]) || !native && !visible(self.0, [x, y, a, b]) {
             return;
         }
+        // Direct2D gets the same lines at the same height, measured with GDI.
+        let measure = native.then(|| CardDc::acquire(null_mut()));
+        let dc = measure.as_ref().map_or(self.0, |d| d.0);
         let f = label_font(size, bold);
-        let prev = SelectObject(self.0, f);
-        SetTextColor(self.0, rgb(c));
-        SetBkMode(self.0, 1);
-        let mut rect = RECT {
-            left: x,
-            top: y,
-            right: x + a,
-            bottom: y + b,
-        };
-        let (line, count) = if b >= 60 && !center {
-            let mut metrics = TEXTMETRICW::default();
-            GetTextMetricsW(self.0, &mut metrics);
+        let prev = SelectObject(dc, f);
+        let mut metrics = TEXTMETRICW::default();
+        let wraps = b >= 60 && !center;
+        if native || wraps {
+            GetTextMetricsW(dc, &mut metrics);
+        }
+        let (line, count) = if wraps {
             let line = metrics.tmHeight.max(1);
             (line, (b / line).max(1))
         } else {
             (b.max(1), 1)
         };
-        let flags = DT_NOPREFIX
-            | DT_END_ELLIPSIS
-            | DT_SINGLELINE
-            | DT_VCENTER
-            | if center { DT_CENTER } else { 0 };
+        if !native {
+            SetTextColor(dc, rgb(c));
+            SetBkMode(dc, 1);
+        }
+        let draw = |text: &str, top: i32| {
+            if native {
+                let height = metrics.tmHeight.max(1);
+                native::submit(fynvi_core::scene::Command::Text {
+                    rect: [x, top + (line - height) / 2, a, height],
+                    text: text.to_owned(),
+                    size,
+                    argb: 0xff000000 | c,
+                    bold,
+                    center,
+                    icon: false,
+                });
+                return;
+            }
+            let mut rect = RECT {
+                left: x,
+                top,
+                right: x + a,
+                bottom: top + line,
+            };
+            DrawTextW(
+                dc,
+                w(text).as_ptr(),
+                -1,
+                &mut rect,
+                DT_NOPREFIX
+                    | DT_END_ELLIPSIS
+                    | DT_SINGLELINE
+                    | DT_VCENTER
+                    | if center { DT_CENTER } else { 0 },
+            );
+        };
         if count < 2 {
-            DrawTextW(self.0, w(s).as_ptr(), -1, &mut rect, flags);
+            draw(s, y);
         } else {
             let words = s.split_whitespace().collect::<Vec<_>>();
             let mut start = 0;
@@ -344,7 +395,7 @@ impl Brush {
                         let candidate = w(&words[start..=end].join(" "));
                         let mut ext = SIZE::default();
                         GetTextExtentPoint32W(
-                            self.0,
+                            dc,
                             candidate.as_ptr(),
                             candidate.len() as i32 - 1,
                             &mut ext,
@@ -355,19 +406,11 @@ impl Brush {
                         end += 1;
                     }
                 }
-                rect.top = y + i * line;
-                rect.bottom = rect.top + line;
-                DrawTextW(
-                    self.0,
-                    w(&words[start..end].join(" ")).as_ptr(),
-                    -1,
-                    &mut rect,
-                    flags,
-                );
+                draw(&words[start..end].join(" "), y + i * line);
                 start = end;
             }
         }
-        SelectObject(self.0, prev);
+        SelectObject(dc, prev);
     }
     pub unsafe fn logo(&self, x: i32, y: i32) {
         // Three separate strokes form a compact, cinematic F mark.
@@ -408,7 +451,35 @@ pub struct Image(
     std::cell::Cell<(HBITMAP, i32, i32, bool)>,
     Option<Logo>,
     std::cell::Cell<std::time::Instant>,
+    std::cell::Cell<u64>,
 );
+/// A new texture name for each picture, so a rescaled one is uploaded again.
+fn picture_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// Draw with GDI+ on a transparent picture, for the graphics device to blend.
+unsafe fn transparent(w: i32, h: i32, draw: impl FnOnce(*mut gp::GpGraphics)) -> Vec<u32> {
+    const PREMULTIPLIED: i32 = 0xe200b;
+    let mut pixels = vec![0u32; (w * h) as usize];
+    let (mut bitmap, mut g) = (null_mut(), null_mut());
+    if gp::GdipCreateBitmapFromScan0(
+        w,
+        h,
+        w * 4,
+        PREMULTIPLIED,
+        pixels.as_mut_ptr().cast(),
+        &mut bitmap,
+    ) == 0
+    {
+        if gp::GdipGetImageGraphicsContext(bitmap as _, &mut g) == 0 {
+            draw(g);
+            gp::GdipDeleteGraphics(g);
+        }
+        gp::GdipDisposeImage(bitmap as _);
+    }
+    pixels
+}
 // SAFETY: bitmaps, GDI+ images and memory streams belong to the process, not
 // to a thread, and an Image has one owner: the loader, then the interface.
 unsafe impl Send for Image {}
@@ -454,6 +525,7 @@ impl Image {
                         Default::default(),
                         Some(Logo(img, stream)),
                         std::cell::Cell::new(std::time::Instant::now()),
+                        picture_id().into(),
                     ));
                 }
                 gp::GdipCreateHBITMAPFromBitmap(img as _, &mut bitmap, 0xff171924);
@@ -471,6 +543,7 @@ impl Image {
                 Default::default(),
                 None,
                 std::cell::Cell::new(std::time::Instant::now()),
+                picture_id().into(),
             ))
         }
     }
@@ -513,6 +586,7 @@ impl Image {
         }
         let cache = CreateCompatibleBitmap(dc, a, b);
         self.3.set((cache, a, b, resume));
+        self.6.set(picture_id());
         if cache.is_null() {
             return;
         }
@@ -551,7 +625,77 @@ impl Image {
     pub unsafe fn show_card(&self, dc: HDC, r: Box4, resume: bool) {
         self.show_card_alpha(dc, r, resume, 255);
     }
+    /// The scaled card bitmap's pixels, top row first.
+    unsafe fn scaled_pixels(&self) -> Vec<u32> {
+        let (cache, w, h, _) = self.3.get();
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut info = BITMAPINFO::default();
+        let head = &mut info.bmiHeader;
+        head.biSize = 40;
+        head.biWidth = w;
+        head.biHeight = -h;
+        head.biPlanes = 1;
+        head.biBitCount = 32;
+        let dc = CardDc::acquire(null_mut());
+        GetDIBits(
+            dc.0,
+            cache,
+            0,
+            h as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        pixels
+    }
+    unsafe fn show_native(&self, [x, y, a, b]: Box4, resume: bool, alpha: u8) {
+        if a <= 0 || b <= 0 || !native::visible([x, y, a, b]) {
+            return;
+        }
+        self.touch();
+        let (_, w, h, shaded) = self.3.get();
+        if let Some(logo) = &self.4 {
+            let aw = a.min(self.1 * b / self.2).max(1);
+            let bh = b.min(self.2 * a / self.1).max(1);
+            if (w, h) != (aw, bh) {
+                self.3.set((null_mut(), aw, bh, false));
+                self.6.set(picture_id());
+            }
+            native::image(
+                [x, y + (b - bh) / 2, aw, bh],
+                0.,
+                1.,
+                (self.6.get(), (aw, bh), false),
+                || {
+                    transparent(aw, bh, |g| {
+                        gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
+                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, aw, bh);
+                    })
+                },
+            );
+            return;
+        }
+        let near = (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
+        if self.3.get().0.is_null() || !near {
+            self.prepare((a, b, resume));
+        }
+        let (cache, w, h, _) = self.3.get();
+        if cache.is_null() {
+            return;
+        }
+        native::image(
+            [x, y, a, b],
+            style::CARD_CORNER as f32 / 2.,
+            alpha as f32 / 255.,
+            (self.6.get(), (w, h), true),
+            || self.scaled_pixels(),
+        );
+    }
     pub unsafe fn show_card_alpha(&self, dc: HDC, [x, y, a, b]: Box4, resume: bool, alpha: u8) {
+        if dc.is_null() {
+            self.show_native([x, y, a, b], resume, alpha);
+            return;
+        }
         if !visible(dc, [x, y, a, b]) {
             return;
         }
@@ -722,24 +866,142 @@ impl Image {
             Default::default(),
             None,
             std::cell::Cell::new(std::time::Instant::now()),
+            picture_id().into(),
         )
     }
 }
+/// Icons drawn as strokes, centred on a point.
+unsafe fn draw_icon(g: *mut gp::GpGraphics, (x, y): (i32, i32), code: u32, size: i32, color: u32) {
+    let mut p = null_mut();
+    let mut brush = null_mut();
+    gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
+    gp::GdipTranslateWorldTransform(g, x as f32, y as f32, gp::MatrixOrderAppend);
+    let s = size as f32 / 20.;
+    gp::GdipCreatePen1(0xff000000 | color, (s * 2.).max(1.5), gp::UnitPixel, &mut p);
+    gp::GdipCreateSolidFill(0xff000000 | color, &mut brush);
+    gp::GdipSetPenLineCap197819(p, gp::LineCapRound, gp::LineCapRound, 0);
+    gp::GdipSetPenLineJoin(p, gp::LineJoinRound);
+    let line = |x: f32, y: f32, u: f32, v: f32| {
+        gp::GdipDrawLine(g, p, x * s, y * s, u * s, v * s);
+    };
+    let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
+        gp::GdipDrawArc(
+            g,
+            p,
+            (x - r) * s,
+            (y - r) * s,
+            2. * r * s,
+            2. * r * s,
+            start,
+            sweep,
+        );
+    };
+    let dot = |x: f32, y: f32, r: f32| {
+        gp::GdipFillEllipse(
+            g,
+            brush as _,
+            (x - r) * s,
+            (y - r) * s,
+            r * 2. * s,
+            r * 2. * s,
+        );
+    };
+    match code {
+        0xe768 | 0xe735 => {
+            let mut pts = [gp::PointF { X: 0., Y: 0. }; 10];
+            let n = if code == 0xe768 { 3 } else { 10 };
+            for (i, pt) in pts.iter_mut().take(n).enumerate() {
+                let angle = i as f32 * std::f32::consts::TAU / n as f32
+                    - if n == 10 {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    };
+                let r = if n == 3 {
+                    9.
+                } else if i % 2 == 0 {
+                    10.
+                } else {
+                    4.6
+                };
+                pt.X = (r * angle.cos() - if n == 3 { 1. } else { 0. }) * s;
+                pt.Y = r * angle.sin() * s;
+            }
+            gp::GdipFillPolygon2(g, brush as _, pts.as_ptr(), n as i32);
+            if n == 3 {
+                gp::GdipDrawPolygon(g, p, pts.as_ptr(), 3);
+            }
+        }
+        0xe721 => {
+            arc(-2., -2., 7., 0., 360.);
+            line(3., 3., 9., 9.);
+        }
+        0xe73e => {
+            line(-8., 0., -3., 5.);
+            line(-3., 5., 8., -6.);
+        }
+        0xe946 => {
+            arc(0., 0., 9., 0., 360.);
+            dot(0., -4., 1.35);
+            line(0., 0., 0., 5.);
+        }
+        0xe8fd => {
+            for y in [-6., 0., 6.] {
+                dot(-8., y, 1.2);
+                line(-4., y, 9., y);
+            }
+        }
+        0xe774 => {
+            arc(0., 0., 9., 0., 360.);
+            line(-4., 4., -1., -1.);
+            line(-1., -1., 4., -4.);
+            line(4., -4., 1., 1.);
+            line(1., 1., -4., 4.);
+        }
+        0xe713 => {
+            arc(0., 0., 7., 0., 360.);
+            arc(0., 0., 2.6, 0., 360.);
+            for i in 0..8 {
+                let (x, y) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                line(x * 7., y * 7., x * 10., y * 10.);
+            }
+        }
+        0xe72c => {
+            arc(0., 0., 8., -42., 303.);
+            line(6., -5., 6., -10.);
+            line(6., -5., 1., -5.);
+        }
+        0xe71a => {
+            gp::GdipFillRectangle(g, brush as _, -7. * s, -7. * s, 14. * s, 14. * s);
+        }
+        0xe8bd => {
+            for x in [-8., -4., 0., 4., 8.] {
+                let h = if x == 0. { 9. } else { 5. };
+                line(x, -h, x, h);
+            }
+        }
+        _ => {
+            let dir = if matches!(code, 0xe72a | 0xe76c) {
+                1.
+            } else {
+                -1.
+            };
+            let arrow = matches!(code, 0xe72a | 0xe72b);
+            let t = if arrow { 9. } else { 3. };
+            if arrow {
+                line(-dir * 9., 0., dir * 9., 0.);
+            }
+            for y in [-7., 7.] {
+                line(dir * (t - 7.), y, dir * t, 0.);
+            }
+        }
+    }
+    gp::GdipDeletePen(p);
+    gp::GdipDeleteBrush(brush as _);
+}
 impl Brush {
     pub unsafe fn glyph(&self, [x, y, a, b]: Box4, code: u32, size: i32, color: u32) {
-        if self.0.is_null() {
-            native::submit(fynvi_core::scene::Command::Text {
-                rect: [x, y, a, b],
-                text: char::from_u32(code).unwrap_or('?').to_string(),
-                size,
-                argb: 0xff000000 | color,
-                bold: false,
-                center: true,
-                icon: true,
-            });
-            return;
-        }
-        if matches!(
+        let drawn = matches!(
             code,
             0xe768
                 | 0xe76b
@@ -756,140 +1018,41 @@ impl Brush {
                 | 0xe71a
                 | 0xe735
                 | 0xe8bd
-        ) {
+        );
+        if self.0.is_null() && drawn && native::compatible() {
+            // The same strokes as the processor path, kept as a small picture.
+            let half = size / 2 + 4;
+            let side = 2 * half;
+            let key = 1 << 63 | (size as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
+            native::image(
+                [x + a / 2 - half, y + b / 2 - half, side, side],
+                0.,
+                1.,
+                (key, (side, side), false),
+                || {
+                    transparent(side, side, |g| {
+                        draw_icon(g, (half, half), code, size, color)
+                    })
+                },
+            );
+            return;
+        }
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::Text {
+                rect: [x, y, a, b],
+                text: char::from_u32(code).unwrap_or('?').to_string(),
+                size,
+                argb: 0xff000000 | color,
+                bold: false,
+                center: true,
+                icon: true,
+            });
+            return;
+        }
+        if drawn {
             let mut g = null_mut();
-            let mut p = null_mut();
-            let mut brush = null_mut();
             if gp::GdipCreateFromHDC(self.0, &mut g) == 0 {
-                gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
-                gp::GdipTranslateWorldTransform(
-                    g,
-                    (x + a / 2) as f32,
-                    (y + b / 2) as f32,
-                    gp::MatrixOrderAppend,
-                );
-                let s = size as f32 / 20.;
-                gp::GdipCreatePen1(0xff000000 | color, (s * 2.).max(1.5), gp::UnitPixel, &mut p);
-                gp::GdipCreateSolidFill(0xff000000 | color, &mut brush);
-                gp::GdipSetPenLineCap197819(p, gp::LineCapRound, gp::LineCapRound, 0);
-                gp::GdipSetPenLineJoin(p, gp::LineJoinRound);
-                let line = |x: f32, y: f32, u: f32, v: f32| {
-                    gp::GdipDrawLine(g, p, x * s, y * s, u * s, v * s);
-                };
-                let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
-                    gp::GdipDrawArc(
-                        g,
-                        p,
-                        (x - r) * s,
-                        (y - r) * s,
-                        2. * r * s,
-                        2. * r * s,
-                        start,
-                        sweep,
-                    );
-                };
-                let dot = |x: f32, y: f32, r: f32| {
-                    gp::GdipFillEllipse(
-                        g,
-                        brush as _,
-                        (x - r) * s,
-                        (y - r) * s,
-                        r * 2. * s,
-                        r * 2. * s,
-                    );
-                };
-                match code {
-                    0xe768 | 0xe735 => {
-                        let mut pts = [gp::PointF { X: 0., Y: 0. }; 10];
-                        let n = if code == 0xe768 { 3 } else { 10 };
-                        for (i, pt) in pts.iter_mut().take(n).enumerate() {
-                            let angle = i as f32 * std::f32::consts::TAU / n as f32
-                                - if n == 10 {
-                                    std::f32::consts::FRAC_PI_2
-                                } else {
-                                    0.
-                                };
-                            let r = if n == 3 {
-                                9.
-                            } else if i % 2 == 0 {
-                                10.
-                            } else {
-                                4.6
-                            };
-                            pt.X = (r * angle.cos() - if n == 3 { 1. } else { 0. }) * s;
-                            pt.Y = r * angle.sin() * s;
-                        }
-                        gp::GdipFillPolygon2(g, brush as _, pts.as_ptr(), n as i32);
-                        if n == 3 {
-                            gp::GdipDrawPolygon(g, p, pts.as_ptr(), 3);
-                        }
-                    }
-                    0xe721 => {
-                        arc(-2., -2., 7., 0., 360.);
-                        line(3., 3., 9., 9.);
-                    }
-                    0xe73e => {
-                        line(-8., 0., -3., 5.);
-                        line(-3., 5., 8., -6.);
-                    }
-                    0xe946 => {
-                        arc(0., 0., 9., 0., 360.);
-                        dot(0., -4., 1.35);
-                        line(0., 0., 0., 5.);
-                    }
-                    0xe8fd => {
-                        for y in [-6., 0., 6.] {
-                            dot(-8., y, 1.2);
-                            line(-4., y, 9., y);
-                        }
-                    }
-                    0xe774 => {
-                        arc(0., 0., 9., 0., 360.);
-                        line(-4., 4., -1., -1.);
-                        line(-1., -1., 4., -4.);
-                        line(4., -4., 1., 1.);
-                        line(1., 1., -4., 4.);
-                    }
-                    0xe713 => {
-                        arc(0., 0., 7., 0., 360.);
-                        arc(0., 0., 2.6, 0., 360.);
-                        for i in 0..8 {
-                            let (x, y) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                            line(x * 7., y * 7., x * 10., y * 10.);
-                        }
-                    }
-                    0xe72c => {
-                        arc(0., 0., 8., -42., 303.);
-                        line(6., -5., 6., -10.);
-                        line(6., -5., 1., -5.);
-                    }
-                    0xe71a => {
-                        gp::GdipFillRectangle(g, brush as _, -7. * s, -7. * s, 14. * s, 14. * s);
-                    }
-                    0xe8bd => {
-                        for x in [-8., -4., 0., 4., 8.] {
-                            let h = if x == 0. { 9. } else { 5. };
-                            line(x, -h, x, h);
-                        }
-                    }
-                    _ => {
-                        let dir = if matches!(code, 0xe72a | 0xe76c) {
-                            1.
-                        } else {
-                            -1.
-                        };
-                        let arrow = matches!(code, 0xe72a | 0xe72b);
-                        let t = if arrow { 9. } else { 3. };
-                        if arrow {
-                            line(-dir * 9., 0., dir * 9., 0.);
-                        }
-                        for y in [-7., 7.] {
-                            line(dir * (t - 7.), y, dir * t, 0.);
-                        }
-                    }
-                }
-                gp::GdipDeletePen(p);
-                gp::GdipDeleteBrush(brush as _);
+                draw_icon(g, (x + a / 2, y + b / 2), code, size, color);
                 gp::GdipDeleteGraphics(g);
                 return;
             }
@@ -936,6 +1099,7 @@ impl Brush {
                 from,
                 to,
                 vertical,
+                round: None,
             });
             return;
         }

@@ -738,12 +738,9 @@ impl Ui {
                 self.mouse,
             );
             if portrait {
-                let saved = SaveDC(d.0);
-                let region = CreateEllipticRgn(xx, r[1], xx + card, r[1] + card);
-                SelectClipRgn(d.0, region);
+                let saved = d.round_clip(r, card);
                 self.poster(d, r, it, false, false);
-                RestoreDC(d.0, saved);
-                DeleteObject(region);
+                d.unclip(saved);
             } else {
                 if hot {
                     d.panel([xx - 2, y + 47, card + 4, h + 4], accent(), 20)
