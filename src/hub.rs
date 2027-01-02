@@ -410,6 +410,7 @@ impl Hub {
                 | "auto_intro"
                 | "auto_credits"
                 | "auto_cinema"
+                | "preview_updates"
         ))
     }
     pub fn saved(&self, api: &Api) -> Vec<Value> {
