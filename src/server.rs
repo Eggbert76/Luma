@@ -880,11 +880,13 @@ fn engine_dropped_timed_out_and_expired_requests() {
     // A write may have been applied, so it is sent once only.
     assert!(api.raw("/write", Some(json!({}))).is_err());
     assert_eq!(count("/write"), 1);
-    // Timeouts are reported after one wait.
+    // Timeouts are reported after one wait. Windows ends this 4 s limit anywhere
+    // from 4 to over 8 s, so the count below proves there was no repeat and the
+    // clock only rules out the ordinary 18 s limit.
     let start = Instant::now();
     let slow = "/Items/1/RemoteImages?slow";
     assert_ne!(api.get(slow).unwrap_err(), fynvi_core::net::DROPPED);
-    assert!(start.elapsed() < Duration::from_secs(8));
+    assert!(start.elapsed() < Duration::from_secs(15));
     assert_eq!(count(slow), 1);
     assert_eq!(api.get("/expired").unwrap_err(), SESSION_EXPIRED);
     assert_eq!(api.get("/expired").unwrap_err(), SESSION_EXPIRED);
