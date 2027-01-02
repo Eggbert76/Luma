@@ -10,7 +10,7 @@ pub enum Event {
     Pause(bool),
     Art(Vec<u8>),
 }
-pub fn start(h: HWND, title: String, detail: String, commands: Sender<String>) -> Sender<Event> {
+pub fn start(h: HWND, title: String, detail: String, commands: deck::Commands) -> Sender<Event> {
     let hwnd = h as usize;
     let (tx, rx) = channel();
     thread::spawn(move || unsafe {
@@ -34,7 +34,7 @@ unsafe fn run(
     hwnd: usize,
     title: String,
     detail: String,
-    commands: Sender<String>,
+    commands: deck::Commands,
     rx: Receiver<Event>,
 ) -> Result<()> {
     let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
