@@ -450,6 +450,10 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
         .iter()
         .any(|(_, a)| matches!(a, Act::Pick("profiles"))));
     assert_eq!(read(u.edits[0]), "");
+    if std::env::var_os("FYNVI_AUDIT").is_some() {
+        audit::shots(h, u);
+        std::process::exit(0);
+    }
     // A failed request must release its in-flight slot, not leave a permanent placeholder.
     let missing = "/Items/fixture/Images/Primary".to_owned();
     u.art.insert(missing.clone(), None);
