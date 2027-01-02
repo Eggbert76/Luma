@@ -1,5 +1,6 @@
 //! Portable application models, endpoint validation and animation physics.
 use serde_json::Value;
+pub mod net;
 pub mod scene;
 
 #[test]

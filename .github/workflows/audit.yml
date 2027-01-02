@@ -1,0 +1,23 @@
+name: Dependency audit
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  schedule:
+    # Advisories are published after code is merged, so check daily.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Check Cargo.lock against the RustSec database
+        run: cargo audit --deny yanked

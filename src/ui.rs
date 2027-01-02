@@ -299,7 +299,7 @@ impl Ui {
         self.hub.history.clear();
         self.hub.recent_details.clear();
         self.hub.data = Value::Null;
-        self.hub.serial = self.hub.serial.wrapping_add(1);
+        self.hub.end_detail_load();
         self.hub.services.reset();
         SendMessageW(self.edits[0], 0xcc, 0, 0);
         self.hub.editing.clear();
@@ -354,7 +354,7 @@ impl Ui {
         self.target = self.scroll;
         self.limit = self.scroll.max(self.limit);
         self.scroll_motion.reset(self.scroll);
-        self.hub.serial += 1;
+        self.hub.end_detail_load();
         self.hub.history.clear();
         self.hub.retain_detail();
         self.reels.clear();
@@ -940,7 +940,7 @@ impl Ui {
             Act::Back => {
                 if self.detail.take().is_some() {
                     self.hub.retain_detail();
-                    self.hub.serial += 1;
+                    self.hub.end_detail_load();
                     if let Some(old) = self.hub.history.pop() {
                         self.show_detail(old)
                     }

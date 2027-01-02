@@ -20,6 +20,7 @@ pub fn event(code: &'static str) {
             | "playback_failed"
             | "preview_failed"
             | "preview_timeout"
+            | "settings_recovered"
     ) {
         return;
     }
@@ -60,6 +61,7 @@ fn format_report(codes: &[&str], crash: bool) -> String {
                 | "playback_failed"
                 | "preview_failed"
                 | "preview_timeout"
+                | "settings_recovered"
         ) {
             s.push_str(code);
             s.push('\n');

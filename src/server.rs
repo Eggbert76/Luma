@@ -102,14 +102,7 @@ fn pooled_session(mode: u32, class: u8) -> Res<*mut c_void> {
 }
 
 fn fail() -> String {
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(12002)=>"Connection timed out. Check the server address, port and network.".into(),
-        Some(12175)=>"Secure connection failed. Check the HTTPS hostname and certificate, or use explicit HTTP on a trusted local network.".into(),
-        Some(12007)=>"Server name was not found. Check the hostname and DNS.".into(),
-        Some(12029)=>"Cannot reach the server. Check the address, port and whether Jellyfin is running.".into(),
-        _=>format!("Connection failed (Windows error {}). Check the server address and network.",error.raw_os_error().unwrap_or(0)),
-    }
+    fynvi_core::net::transport_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
 }
 fn handle(p: *mut c_void) -> Res<Handle> {
     if p.is_null() {
@@ -266,6 +259,24 @@ impl Api {
         serde_json::from_slice(&b).map_err(|_| "Unexpected service response".into())
     }
     fn request_inner(
+        &self,
+        path: &str,
+        verb: &str,
+        body: Option<Value>,
+        auth: bool,
+        headers: Option<&str>,
+        progress: Option<&dyn Fn(usize)>,
+    ) -> Res<Vec<u8>> {
+        let first = self.attempt(path, verb, body.clone(), auth, headers, progress);
+        match first {
+            // A release download reports progress and has its own retry button.
+            Err(e) if progress.is_none() && fynvi_core::net::may_retry(verb, &e) => {
+                self.attempt(path, verb, body, auth, headers, progress)
+            }
+            result => result,
+        }
+    }
+    fn attempt(
         &self,
         path: &str,
         verb: &str,
@@ -801,4 +812,76 @@ fn refinement_malformed_library_is_not_empty() {
     worker.join().unwrap();
     assert!(malformed.is_err());
     assert!(empty.unwrap()[0].1.is_empty());
+}
+
+#[test]
+fn engine_dropped_timed_out_and_expired_requests() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = Api {
+        base: format!("http://{}", listener.local_addr().unwrap()),
+        token: "fixture".into(),
+        ..Default::default()
+    };
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let log = seen.clone();
+    thread::spawn(move || {
+        let mut held = vec![];
+        for socket in listener.incoming() {
+            let mut s = socket.unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut head).unwrap() == 0 {
+                    break;
+                }
+            }
+            let len = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let earlier = {
+                let mut log = log.lock().unwrap();
+                log.push(path.clone());
+                log.iter().filter(|p| **p == path).count() - 1
+            };
+            let (status, body) = match path.as_str() {
+                "/once" if earlier > 0 => ("200 OK", r#"{"ok":true}"#),
+                "/expired" => ("401 Unauthorized", "{}"),
+                "/Items/1/RemoteImages?slow" => {
+                    held.push(s); // Keep the connection open without replying.
+                    continue;
+                }
+                _ => continue, // Close without replying.
+            };
+            write!(
+                s,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let count = |path: &str| seen.lock().unwrap().iter().filter(|p| *p == path).count();
+    // One dropped reply is invisible; a second one is reported, not looped.
+    assert_eq!(api.get("/once").unwrap()["ok"], true);
+    assert_eq!(count("/once"), 2);
+    assert_eq!(api.get("/down").unwrap_err(), fynvi_core::net::DROPPED);
+    assert_eq!(count("/down"), 2);
+    // A write may have been applied, so it is sent once only.
+    assert!(api.raw("/write", Some(json!({}))).is_err());
+    assert_eq!(count("/write"), 1);
+    // Timeouts are reported after one wait.
+    let start = Instant::now();
+    let slow = "/Items/1/RemoteImages?slow";
+    assert_ne!(api.get(slow).unwrap_err(), fynvi_core::net::DROPPED);
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert_eq!(count(slow), 1);
+    assert_eq!(api.get("/expired").unwrap_err(), SESSION_EXPIRED);
+    assert_eq!(api.get("/expired").unwrap_err(), SESSION_EXPIRED);
+    assert_eq!(count("/expired"), 1);
 }

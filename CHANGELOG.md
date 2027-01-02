@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Update serde_json and serde to fix three published security advisories, including a stack overflow when parsing untrusted server responses.
+- Check dependencies against the RustSec advisory database on every change and daily. Clippy warnings now fail the build.
+
 ## 4.4.0 - Refinement
 
 - Restore restrained, 4.2-inspired translucent control surfaces with softer edges. Preserve frosted popovers, matte content, reduced transparency and compact playback controls.
