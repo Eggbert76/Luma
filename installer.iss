@@ -1,18 +1,18 @@
-; Fynvi 4.4.0 - traditional, machine-wide Windows setup.
+; Fynvi 4.5.0 preview. Its own AppId and folder keep the stable installation untouched.
 ; Runtime files are downloaded from their publishers during setup and never
 ; bundled/rehosted by Fynvi. Their digests match runtime.ps1.
-#define AppVersion "4.4.0"
+#define AppVersion "4.5.0-alpha.1"
 
 [Setup]
-AppId={{BEE54591-E0D5-4A2B-B094-F34BBBAC342C}
-AppName=Fynvi
+AppId={{460DE382-5B7D-43F8-B372-390BBF9512A9}
+AppName=Fynvi Alpha
 AppVersion={#AppVersion}
 AppPublisher=Fynvi
 AppPublisherURL=https://github.com/Eggbert76/Fynvi-Jellyfin
 AppSupportURL=https://github.com/Eggbert76/Fynvi-Jellyfin/issues
 AppUpdatesURL=https://github.com/Eggbert76/Fynvi-Jellyfin/releases/latest
-DefaultDirName={autopf}\Fynvi
-DefaultGroupName=Fynvi
+DefaultDirName={autopf}\Fynvi Alpha
+DefaultGroupName=Fynvi Alpha
 UsePreviousGroup=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
@@ -25,7 +25,7 @@ DisableProgramGroupPage=yes
 LicenseFile=LICENSE
 SetupIconFile=target\installer\fynvi.ico
 UninstallDisplayIcon={app}\Fynvi.exe
-UninstallDisplayName=Fynvi
+UninstallDisplayName=Fynvi Alpha
 OutputDir=outputs
 OutputBaseFilename=Fynvi-{#AppVersion}-Setup
 Compression=lzma2/max
@@ -34,7 +34,7 @@ ArchiveExtraction=full
 SetupLogging=yes
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion=4.5.0.0
 VersionInfoProductName=Fynvi
 VersionInfoDescription=Fynvi Windows Setup
 
@@ -55,11 +55,11 @@ Type: files; Name: "{commonprograms}\Luma\Luma.lnk"; Check: IsLegacyUpgrade
 Type: files; Name: "{commondesktop}\Luma.lnk"; Check: IsLegacyUpgrade
 
 [Icons]
-Name: "{group}\Fynvi"; Filename: "{app}\Fynvi.exe"; WorkingDir: "{app}"
-Name: "{commondesktop}\Fynvi"; Filename: "{app}\Fynvi.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Fynvi Alpha"; Filename: "{app}\Fynvi.exe"; WorkingDir: "{app}"
+Name: "{commondesktop}\Fynvi Alpha"; Filename: "{app}\Fynvi.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Fynvi.exe"; Description: "Launch Fynvi"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\Fynvi.exe"; Description: "Launch Fynvi Alpha"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const

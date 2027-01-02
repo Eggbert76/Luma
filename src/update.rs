@@ -351,7 +351,11 @@ fn update_assets() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     let mut r = serde_json::json!({"tag_name":"v99.2.0","assets":[{"name":"Fynvi-99.2.0-Setup.exe","digest":format!("sha256:{sha}")}]});
-    assert!(asset(r.to_string().as_bytes()).is_some());
+    // A preview never updates itself; stable builds accept the newer asset.
+    assert_eq!(
+        asset(r.to_string().as_bytes()).is_some(),
+        env!("CARGO_PKG_VERSION_PRE").is_empty()
+    );
     r["assets"][0]["digest"] = serde_json::Value::Null;
     assert!(asset(r.to_string().as_bytes()).is_none());
 }
