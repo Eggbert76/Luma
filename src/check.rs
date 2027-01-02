@@ -857,6 +857,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(!u.hits.iter().any(|(_, act)| matches!(act, Act::Play(_))));
     assert!(u.spotlight.is_none() && !u.preview.selected());
     assert!(!u.hits.iter().any(|(_, a)| matches!(a, Act::Trailer)));
+    title_backdrop_follows_every_input(u, mem);
     u.hub.data = json!({"episodes":[{"Id":"episode0","Name":"Pilot","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1},{"Id":"episode1","Name":"Return","Type":"Episode","ParentIndexNumber":2,"IndexNumber":1}],"similar":[]});
     u.render(&Brush(mem), 936, 555);
     assert!(u
@@ -1023,6 +1024,98 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     ReleaseDC(h, dc);
 }
 
+/// Decoded artwork that differs from the placeholder sky.
+unsafe fn sample_art() -> Image {
+    let (w, h) = (64u32, 36u32);
+    let mut bmp = b"BM".to_vec();
+    for n in [
+        54 + w * h * 4,
+        0,
+        54,
+        40,
+        w,
+        h,
+        1 | 32 << 16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        bmp.extend(n.to_le_bytes());
+    }
+    for i in 0..w * h {
+        bmp.extend((0xff000000 | (i % w * 4) << 16 | (i / w * 7) << 8 | 0x60).to_le_bytes());
+    }
+    Image::decode(bmp, false).unwrap()
+}
+unsafe fn pixels(mem: HDC, width: i32, height: i32) -> Vec<u32> {
+    let mut copy = window::Surface::new(mem);
+    assert!(copy.reserve(mem, width, height));
+    BitBlt(copy.dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+    GdiFlush();
+    (0..height)
+        .flat_map(|y| copy.row(y, width).to_vec())
+        .map(|p| p & 0xffffff)
+        .collect()
+}
+/// Each step renders over the previous step's cached backdrop, then from
+/// scratch. Any input missing from the cache key shows up as stale pixels.
+unsafe fn title_backdrop_follows_every_input(u: &mut Ui, mem: HDC) {
+    const ART: &str = "/Items/demo/Images/Backdrop/0?maxWidth=1920&quality=90&tag=art";
+    unsafe fn step(u: &mut Ui, mem: HDC, w: i32, h: i32, what: &str) -> Vec<u32> {
+        u.render(&Brush(mem), w, h);
+        let carried = pixels(mem, w, h);
+        u.render(&Brush(mem), w, h);
+        assert!(pixels(mem, w, h) == carried, "cached frame differs: {what}");
+        u.title_backdrop = None;
+        u.render(&Brush(mem), w, h);
+        assert!(pixels(mem, w, h) == carried, "stale backdrop: {what}");
+        carried
+    }
+    let config = u.hub.config.clone();
+    u.hub.fx.transition = None;
+    u.hub.fx.notice = None;
+    for look in 0..5 {
+        u.hub.config["theme"] = json!(look);
+        for opaque in [false, true] {
+            u.hub.config["opaque"] = json!(opaque);
+            style::apply(&u.hub.config);
+            step(u, mem, 936, 555, &format!("theme {look} opaque {opaque}"));
+        }
+    }
+    u.hub.config = config;
+    style::apply(&u.hub.config);
+    step(u, mem, 1440, 800, "restored theme");
+    // Unchanged frames reuse the surface: a marked pixel stays on screen.
+    u.title_backdrop.as_mut().unwrap().surface.row(400, 1440)[1439] = 0xff00ff;
+    u.render(&Brush(mem), 1440, 800);
+    assert_eq!(pixels(mem, 1440, 800)[400 * 1440 + 1439], 0xff00ff);
+    u.title_backdrop = None;
+    // Artwork that is absent, then pending, then arrives with a fade.
+    let original = u.art.remove(ART).unwrap();
+    u.art_retry.insert(
+        ART.into(),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let absent = step(u, mem, 1440, 800, "absent artwork");
+    u.render(&Brush(mem), 1440, 800);
+    assert!(u.art_retry_visible.is_some(), "cached frame must still ask");
+    u.art_retry.remove(ART);
+    u.art.insert(ART.into(), Some(sample_art()));
+    u.art_fades.insert(ART.into(), std::time::Instant::now());
+    u.render(&Brush(mem), 1440, 800);
+    u.art_fades.clear();
+    let arrived = step(u, mem, 1440, 800, "late artwork");
+    assert!(arrived != absent, "late artwork must refresh the backdrop");
+    // A drag step draws a rough stretch that must not outlive the drag.
+    RESIZING.set(true);
+    u.render(&Brush(mem), 1440, 800);
+    RESIZING.set(false);
+    assert!(step(u, mem, 1440, 800, "after resizing") == arrived);
+    u.art.insert(ART.into(), original);
+}
 pub(crate) unsafe fn dump(mem: HDC, width: i32, height: i32, name: &str) {
     let mut info = BITMAPINFO::default();
     let h = &mut info.bmiHeader;
