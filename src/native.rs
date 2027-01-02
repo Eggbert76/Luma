@@ -1,12 +1,13 @@
-//! Direct2D/DirectWrite implementation of the portable scene. Unlike the
-//! legacy presenter, this submits vectors and text directly to the render target.
+//! Direct2D/DirectWrite implementation of the portable scene. Vectors, text and
+//! artwork go straight to the render target. Screens that are still drawn by
+//! the processor are shown through the same target with `display`.
 use super::*;
 use fynvi_core::scene::{Command, Rect, Scene};
 use std::{cell::RefCell, collections::HashMap};
 use windows::{
-    core::{w as wide, Result},
+    core::{w as wide, Interface, Result},
     Win32::{
-        Foundation::HWND as Handle,
+        Foundation::{E_FAIL, HWND as Handle},
         Graphics::{
             Direct2D::{Common::*, *},
             DirectWrite::*,
@@ -15,11 +16,119 @@ use windows::{
     },
 };
 
-thread_local! { static RECORDING: RefCell<Option<Scene>> = const { RefCell::new(None) }; }
+/// Textures kept after a frame, beyond the ones that frame drew.
+const TEXTURE_BUDGET: u64 = 96 * 1024 * 1024;
+
+struct Texture {
+    bitmap: ID2D1Bitmap,
+    brush: ID2D1BitmapBrush,
+    size: (i32, i32),
+    used: u64,
+}
+/// Artwork on the graphics device. Recording uploads what the device lacks, so
+/// a scene only carries texture names.
+#[derive(Default)]
+struct Textures {
+    target: Option<ID2D1RenderTarget>,
+    held: HashMap<u64, Texture>,
+    bytes: u64,
+    frame: u64,
+}
+impl Textures {
+    unsafe fn upload(&mut self, key: u64, size: (i32, i32), opaque: bool, pixels: &[u32]) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        if size.0 <= 0 || size.1 <= 0 || pixels.len() < size.0 as usize * size.1 as usize {
+            return;
+        }
+        let bitmap = bitmap(target, size, opaque, Some(pixels));
+        let brush = bitmap
+            .as_ref()
+            .ok()
+            .and_then(|b| target.CreateBitmapBrush(b, None, None).ok());
+        if let (Ok(bitmap), Some(brush)) = (bitmap, brush) {
+            self.bytes += bytes(size);
+            let used = self.frame;
+            self.held.insert(
+                key,
+                Texture {
+                    bitmap,
+                    brush,
+                    size,
+                    used,
+                },
+            );
+        }
+    }
+    fn trim(&mut self) {
+        if self.bytes > TEXTURE_BUDGET {
+            let mut cold: Vec<_> = self
+                .held
+                .iter()
+                .filter(|(_, t)| t.used < self.frame)
+                .map(|(k, t)| (t.used, *k))
+                .collect();
+            cold.sort_unstable();
+            for (_, key) in cold {
+                if self.bytes <= TEXTURE_BUDGET {
+                    break;
+                }
+                let gone = self.held.remove(&key).unwrap();
+                self.bytes -= bytes(gone.size);
+            }
+        }
+        self.frame += 1;
+    }
+}
+fn bytes((w, h): (i32, i32)) -> u64 {
+    w as u64 * h as u64 * 4
+}
+unsafe fn bitmap(
+    target: &ID2D1RenderTarget,
+    (w, h): (i32, i32),
+    opaque: bool,
+    pixels: Option<&[u32]>,
+) -> Result<ID2D1Bitmap> {
+    target.CreateBitmap(
+        D2D_SIZE_U {
+            width: w as u32,
+            height: h as u32,
+        },
+        pixels.map(|p| p.as_ptr().cast()),
+        w as u32 * 4,
+        &D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: if opaque {
+                    D2D1_ALPHA_MODE_IGNORE
+                } else {
+                    D2D1_ALPHA_MODE_PREMULTIPLIED
+                },
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+        },
+    )
+}
+
+thread_local! {
+    static RECORDING: RefCell<Option<Scene>> = const { RefCell::new(None) };
+    static TEXTURES: RefCell<Textures> = RefCell::default();
+}
 pub fn record(width: i32, height: i32, draw: impl FnOnce()) -> Scene {
+    record_scene(Scene::new(width, height), draw)
+}
+/// Record a browsing page, which must keep the processor path's text and icons.
+pub fn record_compatible(width: i32, height: i32, draw: impl FnOnce()) -> Scene {
+    let mut scene = Scene::new(width, height);
+    scene.compatible = true;
+    record_scene(scene, draw)
+}
+fn record_scene(scene: Scene, draw: impl FnOnce()) -> Scene {
     RECORDING.with(|slot| {
         assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(Scene::new(width, height));
+        *slot.borrow_mut() = Some(scene);
     });
     // Clear the recorder even if a layout panics while unwinding.
     struct Reset;
@@ -36,12 +145,42 @@ pub fn record(width: i32, height: i32, draw: impl FnOnce()) -> Scene {
     drop(reset);
     scene
 }
-pub fn submit(cmd: Command) {
+fn recording<T>(f: impl FnOnce(&mut Scene) -> T) -> T {
     RECORDING.with(|s| {
-        s.borrow_mut()
+        f(s.borrow_mut()
             .as_mut()
-            .expect("native drawing outside a scene")
-            .push(cmd)
+            .expect("native drawing outside a scene"))
+    })
+}
+pub fn submit(cmd: Command) {
+    recording(|s| s.push(cmd));
+}
+pub fn visible(rect: Rect) -> bool {
+    recording(|s| s.visible(rect))
+}
+pub fn compatible() -> bool {
+    recording(|s| s.compatible)
+}
+/// Draw `texture` into `rect`, asking for its pixels only if the device lacks
+/// them. A failed upload makes `draw` fail, which selects the processor path.
+pub unsafe fn image(
+    rect: Rect,
+    radius: f32,
+    opacity: f32,
+    (texture, size, opaque): (u64, (i32, i32), bool),
+    pixels: impl FnOnce() -> Vec<u32>,
+) {
+    TEXTURES.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.target.is_some() && !t.held.contains_key(&texture) {
+            t.upload(texture, size, opaque, &pixels());
+        }
+    });
+    submit(Command::Image {
+        rect,
+        radius,
+        opacity,
+        texture,
     });
 }
 
@@ -70,54 +209,167 @@ struct FontKey {
     center: bool,
     icon: bool,
     wrap: bool,
+    compatible: bool,
+}
+
+fn properties(kind: D2D1_RENDER_TARGET_TYPE) -> D2D1_RENDER_TARGET_PROPERTIES {
+    D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: kind,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.,
+        dpiY: 96.,
+        ..Default::default()
+    }
 }
 
 pub struct NativeRenderer {
-    target: ID2D1HwndRenderTarget,
+    target: ID2D1RenderTarget,
+    window: Option<ID2D1HwndRenderTarget>,
+    frame: Option<ID2D1Bitmap>,
     dwrite: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
+    lines: HashMap<(String, FontKey, i32), (IDWriteTextLayout, i32)>,
     size: (i32, i32),
+}
+impl Drop for NativeRenderer {
+    fn drop(&mut self) {
+        // A replacement renderer may already have installed its own.
+        TEXTURES.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.target.as_ref() == Some(&self.target) {
+                *t = Textures::default();
+            }
+        });
+    }
 }
 impl NativeRenderer {
     pub unsafe fn new(h: HWND, size: (i32, i32)) -> Result<Self> {
-        Self::create(h, size, D2D1_RENDER_TARGET_TYPE_HARDWARE)
+        let target = Self::create(h, size, D2D1_RENDER_TARGET_TYPE_HARDWARE);
+        // Test machines may have no graphics card.
+        #[cfg(test)]
+        let target = target.or_else(|_| Self::create(h, size, D2D1_RENDER_TARGET_TYPE_SOFTWARE));
+        target
     }
+    /// Make the next draw fail as it does when the graphics device is lost.
     #[cfg(test)]
-    pub unsafe fn test_target(h: HWND, size: (i32, i32)) -> Result<Self> {
-        Self::new(h, size).or_else(|_| Self::create(h, size, D2D1_RENDER_TARGET_TYPE_SOFTWARE))
+    pub fn lose_device(&mut self) {
+        self.window = None;
+        self.size = (0, 0);
     }
     unsafe fn create(h: HWND, size: (i32, i32), kind: D2D1_RENDER_TARGET_TYPE) -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let target = factory.CreateHwndRenderTarget(
-            &D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: kind,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.,
-                dpiY: 96.,
-                ..Default::default()
-            },
+        let window = factory.CreateHwndRenderTarget(
+            &properties(kind),
             &D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: Handle(h),
                 pixelSize: D2D_SIZE_U {
                     width: size.0 as u32,
                     height: size.1 as u32,
                 },
+                // The UI clock schedules submissions; don't block a second
+                // time in EndDraw waiting for a refresh. DWM composites them.
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             },
         )?;
+        Self::with_target(window.cast()?, Some(window), size)
+    }
+    /// Draw into a memory bitmap, so tests can read the result.
+    #[cfg(test)]
+    pub unsafe fn to_memory(dc: HDC, size: (i32, i32)) -> Result<Self> {
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let target = factory.CreateDCRenderTarget(&properties(D2D1_RENDER_TARGET_TYPE_DEFAULT))?;
+        let bounds = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: size.0,
+            bottom: size.1,
+        };
+        target.BindDC(windows::Win32::Graphics::Gdi::HDC(dc), &bounds)?;
+        Self::with_target(target.cast()?, None, size)
+    }
+    unsafe fn with_target(
+        target: ID2D1RenderTarget,
+        window: Option<ID2D1HwndRenderTarget>,
+        size: (i32, i32),
+    ) -> Result<Self> {
         let brush = target.CreateSolidColorBrush(&color(0xffffffff), None)?;
         let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        TEXTURES.set(Textures {
+            target: Some(target.clone()),
+            ..Default::default()
+        });
         Ok(Self {
             target,
+            window,
+            frame: None,
             dwrite,
             brush,
             fonts: HashMap::new(),
+            lines: HashMap::new(),
             size,
         })
+    }
+    unsafe fn resize(&mut self, size: (i32, i32)) -> bool {
+        if size != self.size {
+            let pixels = D2D_SIZE_U {
+                width: size.0 as u32,
+                height: size.1 as u32,
+            };
+            if !self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.Resize(&pixels).is_ok())
+            {
+                return false;
+            }
+            self.size = size;
+            self.frame = None;
+        }
+        true
+    }
+    /// Show a frame drawn by the processor. `rows` is how much of it changed.
+    pub unsafe fn display(
+        &mut self,
+        size: (i32, i32),
+        bits: *mut std::ffi::c_void,
+        pitch: u32,
+        mut rows: i32,
+    ) -> bool {
+        if !self.resize(size) {
+            return false;
+        }
+        if self.frame.is_none() {
+            self.frame = bitmap(&self.target, size, true, None).ok();
+            rows = size.1;
+        }
+        let Some(frame) = &self.frame else {
+            return false;
+        };
+        if rows > 0 {
+            GdiFlush();
+            let rect = D2D_RECT_U {
+                left: 0,
+                top: 0,
+                right: size.0 as u32,
+                bottom: rows.clamp(1, size.1) as u32,
+            };
+            if frame.CopyFromMemory(Some(&rect), bits, pitch).is_err() {
+                return false;
+            }
+        }
+        self.target.BeginDraw();
+        self.target.DrawBitmap(
+            frame,
+            None,
+            1.,
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            None,
+        );
+        self.target.EndDraw(None, None).is_ok()
     }
     unsafe fn font(&mut self, key: FontKey) -> Result<IDWriteTextFormat> {
         if let Some(font) = self.fonts.get(&key) {
@@ -134,7 +386,10 @@ impl NativeRenderer {
         let font = self.dwrite.CreateTextFormat(
             family,
             None,
-            DWRITE_FONT_WEIGHT(crate::paint::text_weight(key.size, key.bold)),
+            DWRITE_FONT_WEIGHT(match crate::paint::text_weight(key.size, key.bold) {
+                600 if key.compatible => 400,
+                weight => weight,
+            }),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             key.size.max(1) as f32,
@@ -145,7 +400,7 @@ impl NativeRenderer {
         } else {
             DWRITE_TEXT_ALIGNMENT_LEADING
         })?;
-        font.SetParagraphAlignment(if key.wrap {
+        font.SetParagraphAlignment(if key.wrap || key.compatible && !key.icon {
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR
         } else {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -169,22 +424,65 @@ impl NativeRenderer {
         self.fonts.insert(key, font.clone());
         Ok(font)
     }
+    /// GDI finds no semibold in the Segoe UI family, so it thickens the regular
+    /// weight: each letter is a pixel wider and is smeared by that pixel.
+    fn thickened(key: FontKey) -> bool {
+        key.compatible && !key.icon && crate::paint::text_weight(key.size, key.bold) == 600
+    }
+    /// One line as GDI sets it, with whole-pixel advances, and its indent.
+    unsafe fn line(
+        &mut self,
+        text: &str,
+        key: FontKey,
+        width: i32,
+    ) -> Result<(IDWriteTextLayout, i32)> {
+        let name = (text.to_owned(), key, width);
+        if let Some(line) = self.lines.get(&name) {
+            return Ok(line.clone());
+        }
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        let font = self.font(key)?;
+        // Lines are as tall as their font, so the height only has to fit it.
+        let line = self.dwrite.CreateGdiCompatibleTextLayout(
+            &utf,
+            &font,
+            width as f32,
+            key.size as f32 * 2.,
+            1.,
+            None,
+            false,
+        )?;
+        if Self::thickened(key) {
+            line.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
+                0.,
+                1.,
+                0.,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: utf.len() as u32,
+                },
+            )?;
+        }
+        // Centre on a whole pixel, rounding the way GDI does.
+        let mut indent = 0;
+        if key.center {
+            let mut size = Default::default();
+            line.GetMetrics(&mut size)?;
+            line.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            indent = (width - size.widthIncludingTrailingWhitespace.round() as i32).max(0) / 2;
+        }
+        if self.lines.len() >= 512 {
+            self.lines.clear();
+        }
+        self.lines.insert(name, (line.clone(), indent));
+        Ok((line, indent))
+    }
     pub unsafe fn draw(&mut self, scene: &Scene) -> bool {
         if !scene.balanced() || scene.size.0 <= 0 || scene.size.1 <= 0 {
             return false;
         }
-        if scene.size != self.size {
-            if self
-                .target
-                .Resize(&D2D_SIZE_U {
-                    width: scene.size.0 as u32,
-                    height: scene.size.1 as u32,
-                })
-                .is_err()
-            {
-                return false;
-            }
-            self.size = scene.size;
+        if !self.resize(scene.size) {
+            return false;
         }
         self.target.BeginDraw();
         self.target.Clear(Some(&color(0xff090c12)));
@@ -226,10 +524,28 @@ impl NativeRenderer {
                             bold: *bold,
                             center: *center,
                             icon: *icon,
-                            wrap: !center && !icon && r[3] >= 60,
+                            // Compatible text arrives already broken into lines.
+                            wrap: !scene.compatible && !center && !icon && r[3] >= 60,
+                            compatible: scene.compatible,
                         };
-                        let font = self.font(key)?;
                         self.brush.SetColor(&color(*argb));
+                        if scene.compatible && !icon {
+                            let (line, indent) = self.line(text, key, r[2])?;
+                            let mut origin = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+                            origin.startPoint.X = (r[0] + indent) as f32;
+                            origin.startPoint.Y = r[1] as f32;
+                            for _ in 0..1 + Self::thickened(key) as i32 {
+                                self.target.DrawTextLayout(
+                                    origin.startPoint,
+                                    &line,
+                                    &self.brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                );
+                                origin.startPoint.X += 1.;
+                            }
+                            continue;
+                        }
+                        let font = self.font(key)?;
                         let utf: Vec<u16> = text.encode_utf16().collect();
                         self.target.DrawText(
                             &utf,
@@ -237,7 +553,11 @@ impl NativeRenderer {
                             &rect(*r),
                             &self.brush,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
+                            if scene.compatible {
+                                DWRITE_MEASURING_MODE_GDI_CLASSIC
+                            } else {
+                                DWRITE_MEASURING_MODE_NATURAL
+                            },
                         );
                     }
                     Command::Glass {
@@ -282,10 +602,78 @@ impl NativeRenderer {
                                 },
                                 &gradient,
                             );
+                        } else if let Command::Gradient {
+                            round: Some((shape, radius)),
+                            ..
+                        } = cmd
+                        {
+                            self.target
+                                .PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+                            self.target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: rect(*shape),
+                                    radiusX: *radius,
+                                    radiusY: *radius,
+                                },
+                                &gradient,
+                            );
+                            self.target.PopAxisAlignedClip();
                         } else {
                             self.target.FillRectangle(&r, &gradient);
                         }
                     }
+                    Command::Image {
+                        rect: r,
+                        radius,
+                        opacity,
+                        texture,
+                    } => TEXTURES.with(|t| -> Result<()> {
+                        let mut t = t.borrow_mut();
+                        let frame = t.frame;
+                        let Some(image) = t.held.get_mut(texture) else {
+                            return Err(E_FAIL.into());
+                        };
+                        image.used = frame;
+                        let (w, h) = image.size;
+                        let exact = (r[2], r[3]) == (w, h);
+                        if *radius <= 0. {
+                            self.target.DrawBitmap(
+                                &image.bitmap,
+                                Some(&rect(*r)),
+                                *opacity,
+                                if exact {
+                                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                } else {
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                                },
+                                None,
+                            );
+                            return Ok(());
+                        }
+                        image.brush.SetOpacity(*opacity);
+                        image.brush.SetInterpolationMode(if exact {
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                        } else {
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                        });
+                        let mut place = Default::default();
+                        image.brush.GetTransform(&mut place);
+                        place.M11 = r[2] as f32 / w as f32;
+                        place.M22 = r[3] as f32 / h as f32;
+                        place.M31 = r[0] as f32;
+                        place.M32 = r[1] as f32;
+                        image.brush.SetTransform(&place);
+                        self.target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(*r),
+                                radiusX: *radius,
+                                radiusY: *radius,
+                            },
+                            &image.brush,
+                        );
+                        Ok(())
+                    })?,
+                    Command::PushRound(..) => unreachable!("a scene stores plain clips"),
                     Command::PushClip(r) => {
                         self.target
                             .PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -306,6 +694,36 @@ impl NativeRenderer {
             self.target.PopAxisAlignedClip();
         }
         let end = self.target.EndDraw(None, None).is_ok();
+        TEXTURES.with(|t| t.borrow_mut().trim());
         ok && end
+    }
+}
+
+#[test]
+fn texture_cache_is_bounded_and_keeps_the_current_frame() {
+    unsafe {
+        let dc = GetDC(null_mut());
+        let mut canvas = window::Surface::new(dc);
+        assert!(canvas.reserve(dc, 64, 64));
+        let mut target = NativeRenderer::to_memory(canvas.dc, (64, 64)).unwrap();
+        let size = (1024, 1024);
+        let held = || TEXTURES.with(|t| (t.borrow().bytes, t.borrow().held.len() as u64));
+        let keep = TEXTURE_BUDGET / bytes(size);
+        for id in 0..keep + 20 {
+            let scene = record(64, 64, || {
+                image([0, 0, 64, 64], 8., 1., (id, size, true), || {
+                    vec![0xff336699; 1 << 20]
+                });
+            });
+            assert!(target.draw(&scene));
+            // The newest picture is always among those kept.
+            assert!(target.draw(&scene));
+            assert!(held().0 <= TEXTURE_BUDGET && held().0 == held().1 * bytes(size));
+        }
+        assert_eq!(held().1, keep);
+        drop(target);
+        assert_eq!(held(), (0, 0));
+        drop(canvas);
+        ReleaseDC(null_mut(), dc);
     }
 }

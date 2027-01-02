@@ -872,7 +872,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::ServerActivity)));
     assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::Dashboard)));
     let mut native_target =
-        native::NativeRenderer::test_target(h, (936, 552)).expect("Direct2D render target");
+        native::NativeRenderer::new(h, (936, 552)).expect("Direct2D render target");
     for (category, _, _) in settings::Category::ALL {
         u.action(Act::SettingsPage(category));
         for (width, height) in [(936, 552), (1440, 800), (3440, 1440)] {
@@ -1072,6 +1072,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.spotlight.is_none() && !u.preview.selected());
     assert!(!u.hits.iter().any(|(_, a)| matches!(a, Act::Trailer)));
     title_backdrop_follows_every_input(u, mem);
+    browsing_matches_processor_path(u, mem);
     artwork_slots_follow_the_page(u);
     prepared_artwork_matches_first_paint(mem);
     u.hub.data = json!({"episodes":[{"Id":"episode0","Name":"Pilot","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1},{"Id":"episode1","Name":"Return","Type":"Episode","ParentIndexNumber":2,"IndexNumber":1}],"similar":[]});
@@ -1409,6 +1410,196 @@ unsafe fn title_backdrop_follows_every_input(u: &mut Ui, mem: HDC) {
     RESIZING.set(false);
     assert!(step(u, mem, 1440, 800, "after resizing") == arrived);
     u.art.insert(ART.into(), original);
+}
+/// Draw the page with Direct2D and with the processor. Click targets must be
+/// the same, and the pictures may differ only as far as edge smoothing does.
+unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
+    assert!(u.native_page(), "{name} must be drawn by Direct2D");
+    u.render(&Brush(mem), w, h);
+    let hits: Vec<_> = u.hits.iter().map(|(r, _)| *r).collect();
+    let expected = pixels(mem, w, h);
+    let mut canvas = window::Surface::new(mem);
+    assert!(canvas.reserve(mem, w, h));
+    let mut target = native::NativeRenderer::to_memory(canvas.dc, (w, h)).unwrap();
+    let scene = native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
+    assert!(scene.balanced());
+    assert_eq!(hits, u.hits.iter().map(|(r, _)| *r).collect::<Vec<_>>());
+    assert!(target.draw(&scene), "{name} {w}x{h}");
+    let drawn = pixels(canvas.dc, w, h);
+    let gap = |a: u32, b: u32| {
+        (0..3)
+            .map(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255))
+            .max()
+            .unwrap()
+    };
+    let gaps: Vec<u32> = expected
+        .iter()
+        .zip(&drawn)
+        .map(|(a, b)| gap(*a, *b))
+        .collect();
+    let mean = gaps.iter().sum::<u32>() as f64 / gaps.len() as f64;
+    let far = gaps.iter().filter(|g| **g > 24).count() as f64 * 100. / gaps.len() as f64;
+    // Where each line of text landed, as the shift that fits it best.
+    let mut shifts = std::collections::BTreeMap::new();
+    for cmd in &scene.commands {
+        let fynvi_core::scene::Command::Text { rect, .. } = cmd else {
+            continue;
+        };
+        let [x, y, a, b] = *rect;
+        if x < 3 || y < 80 || x + a + 3 > w || y + b + 3 > h {
+            continue;
+        }
+        let fit = |dx: i32, dy: i32| -> u32 {
+            (y..y + b)
+                .flat_map(|j| (x..x + a).map(move |i| (i, j)))
+                .map(|(i, j)| {
+                    gap(
+                        expected[(j * w + i) as usize],
+                        drawn[((j + dy) * w + i + dx) as usize],
+                    )
+                })
+                .sum()
+        };
+        let best = (-2..=2)
+            .flat_map(|dy| (-2..=2).map(move |dx| (dx, dy)))
+            .min_by_key(|&(dx, dy)| (fit(dx, dy), dx.abs() + dy.abs()))
+            .unwrap();
+        *shifts.entry(best).or_insert(0) += 1;
+    }
+    eprintln!(
+        "{name} {w}x{h}: mean difference {mean:.3} of 255, {far:.3}% above 24, text shifts {shifts:?}"
+    );
+    // Wine lacks Segoe UI and blends transparent gradients wrongly.
+    if std::env::var_os("WINEPREFIX").is_none() {
+        assert!(mean < 3. && far < 3., "{name} {w}x{h} looks different");
+        assert!(
+            shifts.keys().all(|(dx, dy)| *dy == 0 && dx.abs() < 2),
+            "{name} {w}x{h} moved text"
+        );
+    }
+    if std::env::var_os("LUMA_PREVIEW").is_some() {
+        dump(mem, w, h, &format!("{name}-processor-"));
+        dump(canvas.dc, w, h, &format!("{name}-direct2d-"));
+    }
+    if std::env::var_os("LUMA_BENCH").is_some() {
+        let time = |draw: &mut dyn FnMut()| {
+            let mut samples: Vec<_> = (0..36)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    draw();
+                    t.elapsed().as_micros()
+                })
+                .collect();
+            samples.sort();
+            (samples[18], samples[34])
+        };
+        let processor = time(&mut || {
+            u.render(&Brush(mem), w, h);
+            GdiFlush();
+        });
+        let record = time(&mut || {
+            native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
+        });
+        let whole = time(&mut || {
+            let scene = native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
+            assert!(target.draw(&scene));
+        });
+        eprintln!("Times {name} {w}x{h}, microseconds (median, p95): processor {processor:?}, recording alone {record:?}, recording and software Direct2D {whole:?}");
+    }
+    // Losing the device's pictures must be reported, not shown as gaps.
+    drop(target);
+    let mut target = native::NativeRenderer::to_memory(canvas.dc, (w, h)).unwrap();
+    assert!(!target.draw(&scene), "{name}: missing artwork was accepted");
+}
+unsafe fn browsing_matches_processor_path(u: &mut Ui, mem: HDC) {
+    let (data, tab) = (u.hub.data.take(), u.hub.tab);
+    let named = |kind: &str| -> Vec<_> {
+        (0..40)
+            .map(|n| {
+                json!({"Id": format!("{kind}{n}"), "Name": format!("{kind} number {n}"),
+                "Type": kind, "ParentIndexNumber": 1, "IndexNumber": n + 1, "Role": "Keeper",
+                "RunTimeTicks": 25200000000i64, "UserData": {"Played": n == 0},
+                "Overview": "The sisters cross the sound before the weather turns."})
+            })
+            .collect()
+    };
+    u.hub.data = json!({"episodes": named("Episode"), "similar": []});
+    u.hub.season = 1;
+    u.detail.as_mut().unwrap()["People"] = json!(named("Person"));
+    u.art.insert(
+        "/Items/Person0/Images/Primary?maxWidth=400&quality=88".into(),
+        Some(sample_art()),
+    );
+    for (w, h) in [(936, 555), (1440, 800), (2560, 1440)] {
+        for (tab, name) in [(0, "title-episodes"), (1, "title-cast")] {
+            u.hub.tab = tab;
+            both_paths(u, mem, w, h, name);
+        }
+    }
+    (u.hub.data, u.hub.tab) = (data, tab);
+    u.detail.as_mut().unwrap()["People"].take();
+    let (detail, scroll, mouse) = (u.detail.take(), u.scroll, u.mouse);
+    let (sections, limit) = (std::mem::take(&mut u.sections), u.limit);
+    let items: Vec<_> = (0..60)
+        .map(|n| {
+            let id = format!("grid{n}");
+            // One title keeps its placeholder.
+            if n != 1 {
+                u.art.insert(
+                    format!("/Items/{id}/Images/Primary?maxWidth=400&quality=88"),
+                    Some(sample_art()),
+                );
+            }
+            json!({
+                "Id": id, "Name": format!("Meridian Signal {n}"), "ProductionYear": 2001 + n,
+                "Type": if n % 3 == 0 { "Series" } else { "Movie" }, "CommunityRating": 7.5,
+                "Overview": "When the tide uncovers a long-lost research station, two sisters return.",
+                "RunTimeTicks": 66600000000i64, "MediaStreams": [{"Type":"Video","Width":3840}],
+                "UserData": {"Played": n == 4, "UnplayedItemCount": n * 9,
+                    "PlaybackPositionTicks": if n == 5 { 30000000000i64 } else { 0 }},
+            })
+        })
+        .collect();
+    u.art_retry.insert(
+        "/Items/grid1/Images/Primary?maxWidth=400&quality=88".into(),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    u.sections.push(("Movies".into(), items));
+    u.stack
+        .push((Page::Browse("Movies".into(), String::new(), 0), 0));
+    let config = u.hub.config.clone();
+    u.scroll = 0;
+    u.target = 0;
+    for look in 0..5 {
+        u.hub.config["theme"] = json!(look);
+        u.hub.config["opaque"] = json!(look == 2);
+        style::apply(&u.hub.config);
+        both_paths(u, mem, 1440, 800, &format!("library-theme{look}"));
+    }
+    u.hub.config = config.clone();
+    style::apply(&u.hub.config);
+    both_paths(u, mem, 2560, 1440, "library");
+    u.scroll = 333;
+    u.target = 333;
+    u.mouse = (300, 400);
+    both_paths(u, mem, 1440, 800, "library-hover");
+    for view in ["List", "Large"] {
+        u.hub.config["library"]["Movies"]["view"] = json!(view);
+        both_paths(u, mem, 1440, 800, &format!("library-{view}"));
+    }
+    // The search field and menus stay with the processor.
+    u.quick = true;
+    assert!(!u.native_page());
+    u.quick = false;
+    SetWindowTextW(u.edits[3], w("tide").as_ptr());
+    assert!(!u.native_page());
+    SetWindowTextW(u.edits[3], w("").as_ptr());
+    u.hub.config = config;
+    u.stack.pop();
+    u.art.retain(|k, _| !k.contains("/grid"));
+    u.art_retry.clear();
+    (u.detail, u.scroll, u.target, u.mouse) = (detail, scroll, scroll, mouse);
+    (u.sections, u.limit) = (sections, limit);
 }
 pub(crate) unsafe fn dump(mem: HDC, width: i32, height: i32, name: &str) {
     let mut info = BITMAPINFO::default();
