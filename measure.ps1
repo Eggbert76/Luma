@@ -186,8 +186,8 @@ function Measure-Run([string]$Exe, [string]$Timing) {
         $app.Refresh()
         $extra = [ordered]@{
             'Idle CPU (% of one core)' = ($app.TotalProcessorTime.TotalMilliseconds - $cpu) / $clock.Elapsed.TotalMilliseconds * 100
-            'Idle GPU (%)' = ($gpu | Measure-Object Load -Average).Average
-            'GPU memory (MB)' = ($gpu | Measure-Object Memory -Average).Average
+            'Idle GPU (%)' = if ($gpu.Count) { ($gpu | Measure-Object Load -Average).Average }
+            'GPU memory (MB)' = if ($gpu.Count) { ($gpu | Measure-Object Memory -Average).Average }
             'Idle memory, working set (MB)' = $app.WorkingSet64 / 1MB
             'Idle memory, private (MB)' = $app.PrivateMemorySize64 / 1MB
         }
