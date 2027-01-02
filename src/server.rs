@@ -27,6 +27,9 @@ impl Drop for Permit {
 static GENERAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DOWNLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// shortcut: an abandoned artwork request holds its place until the server
+// replies or times out; close its WinHTTP handle if 16 proves too few.
+static ARTWORK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn try_permit(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Permit> {
     counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -35,11 +38,13 @@ fn try_permit(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> O
         .ok()
         .map(|_| Permit(counter))
 }
-fn request_permit(api: &Api, class: u8, asset: bool) -> Res<Permit> {
+fn request_permit(api: &Api, path: &str, class: u8, asset: bool) -> Res<Permit> {
     let (counter, max) = if asset {
         (&DOWNLOADS, 2)
     } else if class == 2 {
         (&REPORTS, 3)
+    } else if class == 1 || path.contains("/Images/") {
+        (&ARTWORK, 16)
     } else {
         (&GENERAL, 8)
     };
@@ -310,7 +315,7 @@ impl Api {
                 && !auth
                 && self.base == "https://github.com"
                 && path.starts_with("/Eggbert76/Fynvi-Jellyfin/releases/download/");
-            let _permit = request_permit(self, class, asset)?;
+            let _permit = request_permit(self, path, class, asset)?;
             let s = pooled_session(mode, class)?;
             let started = std::time::Instant::now();
             let connect_host = if host.contains(':') {

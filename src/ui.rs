@@ -63,6 +63,7 @@ pub enum Msg {
     TrackChoice(bool, String),
     Mixer(i32, bool, i64, i64),
     Ended,
+    Reconnecting,
     PlaybackData(String, Value),
     Sheet(String, i64, Vec<u8>),
     More(u64, Value),
@@ -73,7 +74,7 @@ pub enum Msg {
     Login(u64, Res<Api>),
     Connection(u64, Res<()>),
     Data(u64, Res<Vec<Section>>),
-    Art(u64, String, Vec<u8>),
+    Art(u64, String, Option<Image>),
     Time(i64, i64, bool),
     Done(Res<()>),
     SyncFailed,
@@ -146,6 +147,12 @@ pub struct HeroCache {
     hits: Vec<(Box4, Act)>,
     previous: Option<(window::Surface, std::time::Instant)>,
 }
+/// An artwork download in progress. Dropping it from `Ui::art_jobs` frees its
+/// slot at once; its thread ends when the network call returns.
+pub struct ArtJob {
+    pub id: u64,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 /// A title page's artwork and gradients, composed once in window coordinates.
 pub struct TitleBackdrop {
     pub(crate) surface: window::Surface,
@@ -195,7 +202,10 @@ pub struct Ui {
     pub art_retry: HashMap<String, std::time::Instant>,
     pub art_retry_visible: Option<std::time::Instant>,
     pub gen: u64,
-    pub jobs: usize,
+    pub art_jobs: HashMap<String, ArtJob>,
+    pub art_serial: u64,
+    /// Missing artwork drawn this frame, in drawing order, with its size.
+    pub art_wanted: Vec<(String, (i32, i32, bool))>,
     pub sky: Image,
 }
 pub unsafe fn read(h: HWND) -> String {
@@ -272,6 +282,9 @@ impl Ui {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.gen = self.gen.wrapping_add(1);
+        for (_, job) in self.art_jobs.drain() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.art.retain(|_, img| img.is_some());
         self.art_retry.clear();
         self.art_retry_visible = None;
@@ -1037,16 +1050,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     } else {
                         txt(&self.hub.config, "subtitle_memory").to_owned()
                     };
-                    if self.hub.enabled("series_tracks") && !txt(&v, "SeriesId").is_empty() {
+                    deck.prepare(&v, a.clone(), tx.clone());
+                    if self.hub.enabled("series_tracks") {
                         let pref = &self.hub.config["series_tracks_by_user"][hub::key(&a)]
-                            [txt(&v, "SeriesId")];
+                            [deck.track_key()];
                         port.audio_language = txt(pref, "audio").to_owned();
                         if let Some(lang) = pref["sub"].as_str() {
                             port.subtitles = lang != "off";
                             port.subtitle_language = lang.into();
                         }
                     }
-                    deck.prepare(&v, a.clone(), tx.clone());
                     let is_ep = txt(&v, "Type") == "Episode";
                     let poster_id = if is_ep && !txt(&v, "SeriesId").is_empty() {
                         txt(&v, "SeriesId")
@@ -1164,16 +1177,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 }
                 Msg::TrackChoice(audio, lang) => {
                     if let (Some(d), Some(api)) = (&self.deck, &self.api) {
-                        let series = &d.controls.series;
-                        if self.hub.enabled("series_tracks") && !series.is_empty() {
+                        if self.hub.enabled("series_tracks") {
                             self.hub.config["series_tracks_by_user"][hub::key(api)]
-                                [series.as_str()][if audio { "audio" } else { "sub" }] =
-                                json!(lang);
-                            self.hub.save();
-                        } else if !audio && lang != "off" {
-                            self.hub.config["subtitle_memory"] = json!(lang);
-                            self.hub.save();
+                                [d.track_key()][if audio { "audio" } else { "sub" }] = json!(lang);
                         }
+                        // Outside a series, a language also becomes the default.
+                        if (d.controls.series.is_empty() || !self.hub.enabled("series_tracks"))
+                            && !audio
+                            && lang != "off"
+                        {
+                            self.hub.config["subtitle_memory"] = json!(lang);
+                        }
+                        self.hub.save();
                     }
                 }
                 Msg::DashboardAccess(serial, result) => self.dashboard_result(serial, result),
@@ -1268,25 +1283,20 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     Err(e) => self.status = e,
                 },
                 Msg::Fav(_, _, _) => {}
-                Msg::Art(g, key, bytes) => {
-                    self.jobs = self.jobs.saturating_sub(1);
-                    if g == self.gen {
-                        let logo = key.contains("/Images/Logo?");
-                        let had_bytes = !bytes.is_empty();
-                        let image = Image::decode(bytes, logo);
-                        if !logo && image.is_some() && !self.scrolling() && !style::reduced() {
-                            self.art_fades
-                                .insert(key.clone(), std::time::Instant::now());
-                        }
+                Msg::Art(id, key, image) => {
+                    if self.art_jobs.get(&key).is_some_and(|job| job.id == id) {
+                        self.art_jobs.remove(&key);
                         if image.is_some() {
+                            if !key.contains("/Images/Logo?")
+                                && !self.scrolling()
+                                && !style::reduced()
+                            {
+                                self.art_fades
+                                    .insert(key.clone(), std::time::Instant::now());
+                            }
                             self.art_retry.remove(&key);
                             self.art.insert(key, image);
                         } else {
-                            if had_bytes {
-                                if let Some(api) = self.api.as_ref() {
-                                    hub::invalidate_artwork(api, &key);
-                                }
-                            }
                             self.art.remove(&key);
                             self.art_retry.insert(
                                 key,
@@ -1305,9 +1315,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             }
                         }
                         self.trim_art();
-                        if self.scrolling() {
-                            break;
-                        }
                     }
                 }
                 Msg::Connection(g, result) => {
@@ -1455,6 +1462,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         d.sheet(id, n, b)
                     }
                 }
+                Msg::Reconnecting => {
+                    if let Some(d) = &mut self.deck {
+                        d.controls.reconnecting = true;
+                        d.ready = false;
+                        d.motion();
+                    }
+                }
                 Msg::Ended => {
                     if let Some(d) = &mut self.deck {
                         d.controls.ended = true
@@ -1483,6 +1497,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             }
                         }
                         d.ready = true;
+                        d.controls.reconnecting = false;
                         d.auto_skip(
                             self.hub.enabled("auto_intro"),
                             self.hub.enabled("auto_credits"),
@@ -1642,10 +1657,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         // use spare capacity and never take all five normal artwork slots.
         if let Some(online) = online.filter(|k| !self.art.contains_key(k)) {
             if (self.art.contains_key(&local) || self.art_retry.contains_key(&local))
-                && self.jobs < 2
+                && self.art_jobs.len()
+                    + self
+                        .art_wanted
+                        .iter()
+                        .filter(|(k, _)| !self.art_jobs.contains_key(k))
+                        .count()
+                    < 2
                 && !self.scrolling()
             {
-                self.request_art(online);
+                self.request_art(online, r, resume);
             }
         }
     }
@@ -1686,19 +1707,20 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
     }
     unsafe fn card_image(&mut self, d: &Brush, r: Box4, key: String, resume: bool) {
-        if let Some(img) = self.art.get(&key) {
-            if let Some(img) = img {
-                let alpha = self.art_fades.get(&key).map_or(255, |t| {
-                    (255. * (t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)) as u8
-                });
-                img.show_card_alpha(d.0, r, resume, alpha);
-            }
+        if let Some(Some(img)) = self.art.get(&key) {
+            let alpha = self.art_fades.get(&key).map_or(255, |t| {
+                (255. * (t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)) as u8
+            });
+            img.show_card_alpha(d.0, r, resume, alpha);
             return;
         }
-        self.request_art(key);
+        self.request_art(key, r, resume);
     }
-    fn request_art(&mut self, key: String) {
-        if self.jobs >= 5 || self.art.contains_key(&key) {
+    /// Ask for artwork drawn this frame. `start_art` decides what loads now.
+    pub(crate) fn request_art(&mut self, key: String, [_, _, w, h]: Box4, resume: bool) {
+        if matches!(self.art.get(&key), Some(Some(_)))
+            || self.art_wanted.iter().any(|(k, _)| *k == key)
+        {
             return;
         }
         if let Some(retry) = self.art_retry.get(&key).copied() {
@@ -1709,20 +1731,60 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             self.art_retry.remove(&key);
         }
-        let tx = self.tx.clone();
-        let Some(mut api) = self.api.clone() else {
-            return;
-        };
-        api.cancel = self.load_cancel.clone();
-        let g = self.gen;
-        self.jobs += 1;
-        self.art.insert(key.clone(), None);
-        thread::spawn(move || {
-            let bytes = hub::artwork(&api, &key);
-            let _ = tx.send(Msg::Art(g, key, bytes));
-        });
+        self.art_wanted.push((key, (w, h, resume)));
+    }
+    /// Load what the finished frame was missing, five at a time in drawing
+    /// order. Downloads the frame no longer shows give up their slots.
+    pub(crate) fn start_art(&mut self) {
+        let wanted = std::mem::take(&mut self.art_wanted);
+        for (key, size) in &wanted {
+            // A placeholder without a job belongs to a test fixture.
+            if self.art.contains_key(key) {
+                continue;
+            }
+            if self.art_jobs.len() >= 5 {
+                let stale = self
+                    .art_jobs
+                    .keys()
+                    .find(|k| !wanted.iter().any(|(w, _)| w == *k))
+                    .cloned();
+                let Some(stale) = stale else { return };
+                if let Some(job) = self.art_jobs.remove(&stale) {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.art.remove(&stale);
+            }
+            let Some(mut api) = self.api.clone() else {
+                return;
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            api.cancel = Some(cancel.clone());
+            self.art_serial += 1;
+            let id = self.art_serial;
+            self.art_jobs.insert(key.clone(), ArtJob { id, cancel });
+            self.art.insert(key.clone(), None);
+            let (tx, key, size) = (self.tx.clone(), key.clone(), *size);
+            thread::spawn(move || {
+                let bytes = hub::artwork(&api, &key);
+                if api.cancelled() {
+                    return;
+                }
+                let found = !bytes.is_empty();
+                let image = unsafe { Image::decode(bytes, key.contains("/Images/Logo?")) };
+                match &image {
+                    Some(image) => unsafe { image.prepare(size) },
+                    None if found => hub::invalidate_artwork(&api, &key),
+                    None => {}
+                }
+                let _ = tx.send(Msg::Art(id, key, image));
+            });
+        }
     }
     pub unsafe fn render(&mut self, d: &Brush, width: i32, height: i32) {
+        self.render_page(d, width, height);
+        self.start_art();
+    }
+    unsafe fn render_page(&mut self, d: &Brush, width: i32, height: i32) {
         self.hits.clear();
         self.art_retry_visible = None;
         if self.detail.is_none() {
@@ -3317,7 +3379,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             self.art_retry_visible = None;
             dirty = true;
         }
-        if self.jobs > 0
+        if !self.art_jobs.is_empty()
             && !style::reduced()
             && !self.scrolling()
             && self.deck.is_none()
@@ -3459,7 +3521,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let cache = match self.title_backdrop.take() {
             Some(cache) if cache.key == key => {
                 // Drawing requests missing artwork; a cached frame must too.
-                self.request_art(art);
+                self.request_art(art, [x - 16, top, a + 32, y + b - top], false);
                 cache
             }
             old => {

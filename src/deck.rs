@@ -5,7 +5,51 @@ pub(crate) use buttons::finishes;
 mod console;
 use super::*;
 pub use console::*;
+/// Lets a command reach the player at once instead of at its next 75 ms check.
+/// The slot is empty whenever no libmpv handle is alive.
+type Waker = (usize, unsafe extern "C" fn(*mut std::ffi::c_void));
+#[derive(Clone, Default)]
+pub struct Wake(std::sync::Arc<std::sync::Mutex<Option<Waker>>>);
+impl Wake {
+    pub fn set(&self, target: Option<Waker>) {
+        *self.0.lock().unwrap() = target;
+    }
+    fn ring(&self) {
+        // Held during the call so the player cannot be destroyed underneath it.
+        if let Some((player, wake)) = *self.0.lock().unwrap() {
+            unsafe { wake(player as _) }
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Commands(Sender<String>, Wake);
+impl Commands {
+    pub fn send(&self, command: String) -> Result<(), std::sync::mpsc::SendError<String>> {
+        self.0.send(command)?;
+        self.1.ring();
+        Ok(())
+    }
+}
+#[test]
+fn engine_commands_wake_the_player() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    unsafe extern "C" fn count(player: *mut std::ffi::c_void) {
+        (*(player as *const AtomicUsize)).fetch_add(1, Ordering::AcqRel);
+    }
+    let rung = AtomicUsize::new(0);
+    let (tx, rx) = channel();
+    let wake = Wake::default();
+    let commands = Commands(tx, wake.clone());
+    commands.send("before".into()).unwrap();
+    wake.set(Some((&rung as *const _ as usize, count)));
+    commands.send("during".into()).unwrap();
+    wake.set(None);
+    commands.send("after".into()).unwrap();
+    assert_eq!(rung.load(Ordering::Acquire), 1);
+    assert_eq!(rx.try_iter().count(), 3);
+}
 pub struct Port {
+    pub wake: Wake,
     pub wid: usize,
     pub subtitles: bool,
     pub subtitle_language: String,
@@ -19,7 +63,7 @@ pub struct Deck {
     pub console: Console,
     pub controls: Controls,
     pub host: HWND,
-    pub tx: Sender<String>,
+    pub tx: Commands,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub pos: i64,
     pub duration: i64,
@@ -83,6 +127,8 @@ impl Deck {
         }
         SetFocus(parent);
         let (tx, commands) = channel();
+        let wake = Wake::default();
+        let tx = Commands(tx, wake.clone());
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let name = if txt(v, "SeriesName").is_empty() {
             txt(v, "Name").to_string()
@@ -132,6 +178,7 @@ impl Deck {
                 },
             },
             Port {
+                wake,
                 wid: host as usize,
                 subtitles: true,
                 subtitle_language: "eng".into(),
@@ -492,6 +539,7 @@ pub struct Controls {
     pub skip: Vec<Value>,
     skipped: Vec<i64>,
     pub series: String,
+    pub reconnecting: bool,
     pub tracks: Vec<Track>,
     pub stats: String,
     pub method: String,
@@ -545,6 +593,14 @@ impl Deck {
             return;
         }
         self.controls.presence = Some(desktop::presence(data));
+    }
+    /// Films remember track choices under their own id, episodes under the series.
+    pub fn track_key(&self) -> &str {
+        if self.controls.series.is_empty() {
+            &self.controls.id
+        } else {
+            &self.controls.series
+        }
     }
     pub fn prepare(&mut self, v: &Value, api: Api, tx: Sender<Msg>) {
         let id = txt(v, "Id").to_owned();
