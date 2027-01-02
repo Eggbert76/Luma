@@ -151,7 +151,7 @@ impl Pause {
                 );
             }
             SetWindowLongPtrW(self.layer, GWLP_USERDATA, buf.dc as isize);
-            SetWindowPos(
+            scale::place(
                 self.layer,
                 HWND_TOP,
                 0,
@@ -178,6 +178,11 @@ impl Pause {
             ShowWindow(self.layer, SW_SHOWNOACTIVATE);
         }
         UpdateWindow(self.layer);
+    }
+}
+impl Pause {
+    pub(super) fn rescaled(&mut self) {
+        self.key = Default::default();
     }
 }
 #[test]

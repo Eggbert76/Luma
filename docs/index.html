@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fynvi for Jellyfin</title>
+<meta name="claude:search" content="Website for Fynvi, an open-source Jellyfin desktop client for Windows. Shows the app, its playback features, accent colours, shortcuts and installation steps, with download links. A dark night scene with a large moon over violet mountains. Product landing page, app homepage.">
+<meta name="description" content="Fynvi is a free, open-source Jellyfin client for Windows 10 and 11, written in Rust with built-in mpv playback.">
+<meta name="theme-color" content="#221d47">
+<link rel="canonical" href="https://eggbert76.github.io/Fynvi-Jellyfin/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Fynvi, a Jellyfin client for Windows">
+<meta property="og:description" content="Free and open source, written in Rust, with built-in mpv playback.">
+<meta property="og:url" content="https://eggbert76.github.io/Fynvi-Jellyfin/">
+<meta property="og:image" content="https://eggbert76.github.io/Fynvi-Jellyfin/home.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111925'/%3E%3Cg stroke-width='6' stroke-linecap='round'%3E%3Cpath d='M21 17v30' stroke='%2368ead1' stroke-width='12'/%3E%3Cpath d='M33 20h15' stroke='%2383bdfb' stroke-width='12'/%3E%3Cpath d='M33 33h8' stroke='%23a28aff' stroke-width='12'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+:root{color-scheme:dark;--accent:#68ead1;--bg:#070f14;--panel:#142630;--ink:#f5f6ff;--dim:#b3bace}
+:root:has(#lilac:checked){--accent:#b69bff}
+:root:has(#ice:checked){--accent:#7dcaff}
+:root:has(#amber:checked){--accent:#ffb981}
+:root:has(#rose:checked){--accent:#ff92b8}
+:root:has(#silver:checked){--accent:#e1e4ed}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Segoe UI Variable Text","Segoe UI",Selawik,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Segoe UI Variable Display","Segoe UI",Selawik,system-ui,sans-serif;line-height:1.1;margin:0;text-wrap:balance}
+h1{font-size:clamp(36px,4.6vw,60px);letter-spacing:-.02em}
+h2{font-size:clamp(28px,3.2vw,42px);letter-spacing:-.015em}
+h3{font-size:20px;line-height:1.3}
+p{margin:0;max-width:62ch}
+a{color:var(--accent);text-underline-offset:3px}
+a:focus-visible,input:focus-visible+span{outline:3px solid #fff;outline-offset:3px}
+img{display:block;max-width:100%;height:auto}
+.band{padding:clamp(56px,8vw,112px) max(5vw,20px)}
+.in{max-width:1240px;margin:auto}
+.dim{color:var(--dim)}
+
+.hero{position:relative;background:linear-gradient(#17142f,#3a3170 620px,#171a36 900px);padding-top:0;padding-bottom:0;overflow:clip}
+.stars{position:absolute;left:0;top:0;width:1.5px;height:1.5px;border-radius:50%;box-shadow:77.8vw 456px 0 0px #ffffff55,89.7vw 493px 0 0.5px #ffffff88,76.7vw 429px 0 0px #ffffff55,72.3vw 40px 0 0px #ffffff88,46.9vw 6px 0 0px #ffffffcc,90.3vw 28px 0 0px #ffffffcc,29.9vw 121px 0 0px #ffffffcc,18.2vw 43px 0 0.5px #ffffff88,64.2vw 393px 0 0px #ffffffcc,2.3vw 345px 0 0.5px #ffffff55,25.7vw 225px 0 0px #ffffff55,64.8vw 6px 0 0px #ffffff88,27.6vw 191px 0 0.5px #ffffffcc,41.6vw 292px 0 0px #ffffffcc,44.4vw 361px 0 0.5px #ffffffcc,66.8vw 535px 0 0px #ffffff55,38.6vw 543px 0 0px #ffffffcc,61.1vw 33px 0 0px #ffffff88,28.4vw 223px 0 0px #ffffff88,53.0vw 271px 0 0px #ffffffcc,92.9vw 372px 0 0.5px #ffffff88,2.7vw 433px 0 0.5px #ffffff55,63.3vw 229px 0 0.5px #ffffff88,5.3vw 176px 0 0px #ffffff55,58.2vw 405px 0 0px #ffffff55,79.8vw 125px 0 0.5px #ffffff88,25.1vw 423px 0 0px #ffffffcc,9.8vw 454px 0 0px #ffffff55,97.9vw 457px 0 0.5px #ffffffcc,11.5vw 350px 0 0px #ffffff55,20.4vw 29px 0 0.5px #ffffff55,12.4vw 248px 0 0.5px #ffffff88,45.6vw 147px 0 0.5px #ffffffcc,42.0vw 436px 0 0.5px #ffffff55,95.3vw 411px 0 0px #ffffff88,11.4vw 500px 0 0.5px #ffffffcc,84.7vw 154px 0 0.5px #ffffffcc,72.5vw 391px 0 0px #ffffffcc,27.9vw 134px 0 0px #ffffffcc,98.0vw 513px 0 0.5px #ffffff55,62.8vw 5px 0 0px #ffffff88,2.7vw 21px 0 0px #ffffffcc,27.8vw 423px 0 0.5px #ffffff55,55.1vw 353px 0 0px #ffffff88,47.9vw 118px 0 0px #ffffff88,74.5vw 470px 0 0px #ffffff55,44.7vw 460px 0 0px #ffffff88,42.4vw 145px 0 0px #ffffff88,15.3vw 468px 0 0.5px #ffffff88,29.1vw 425px 0 0px #ffffff88,65.4vw 325px 0 0px #ffffff88,7.9vw 46px 0 0.5px #ffffffcc,48.5vw 384px 0 0px #ffffff55,7.6vw 119px 0 0.5px #ffffffcc,8.2vw 170px 0 0.5px #ffffffcc,32.8vw 494px 0 0px #ffffff88,65.7vw 183px 0 0px #ffffff88,70.9vw 319px 0 0.5px #ffffff88,43.8vw 450px 0 0px #ffffff88,31.8vw 224px 0 0.5px #ffffffcc,24.8vw 203px 0 0px #ffffff55,36.3vw 222px 0 0px #ffffff55,73.9vw 206px 0 0px #ffffffcc,15.5vw 331px 0 0px #ffffff55,9.0vw 254px 0 0px #ffffff55,22.1vw 32px 0 0px #ffffffcc,29.6vw 13px 0 0px #ffffff55,58.2vw 171px 0 0.5px #ffffff55,33.5vw 153px 0 0px #ffffff88,8.5vw 355px 0 0px #ffffff55}
+.moon{position:absolute;width:clamp(260px,37vw,560px);aspect-ratio:1;border-radius:50%;right:max(4vw,calc(50vw - 640px));top:96px;background:radial-gradient(circle at 68% 34%,#fff8,transparent 55%),linear-gradient(250deg,color-mix(in srgb,var(--accent) 45%,#fff),color-mix(in srgb,var(--accent) 50%,#4b4590));box-shadow:0 0 140px 20px color-mix(in srgb,var(--accent) 24%,transparent)}
+.ridges{position:absolute;left:0;top:380px;width:100%;height:400px}
+.hero::after{content:"";position:absolute;inset:779px 0 0;background:linear-gradient(#171a36,var(--bg) 420px)}
+.hero>.in{position:relative;z-index:1}
+nav{display:flex;align-items:center;gap:8px 28px;padding-block:20px}
+nav a{color:var(--ink);text-decoration:none;padding-block:10px}
+nav a:hover{text-decoration:underline}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:19px;letter-spacing:.26em;margin-right:auto}
+.brand svg{width:34px;height:30px}
+.lead{padding-block:clamp(56px,8vw,112px) 72px;max-width:600px;display:grid;gap:22px;min-height:470px;align-content:start}
+.lead p{font-size:19px;max-width:44ch;text-shadow:0 1px 12px #17142f}
+.go{display:flex;flex-wrap:wrap;gap:12px}
+.btn{display:inline-flex;align-items:center;min-height:50px;padding:0 26px;border-radius:25px;font-weight:600;text-decoration:none;background:var(--ink);color:#0a0d14}
+.btn:hover{background:var(--accent)}
+.btn.alt{background:#0d1420cc;color:var(--ink);box-shadow:inset 0 0 0 1px #ffffff38}
+.btn.alt:hover{background:#1d2740}
+.lead .small,.small{font-size:15px}
+.shot{border-radius:16px;box-shadow:0 0 0 1px #ffffff24,0 40px 90px #000a;width:100%}
+figure{margin:0}
+figcaption{color:var(--dim);font-size:14px;padding-top:14px}
+
+.feat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:40px 48px;margin-top:44px}
+.feat p{color:var(--dim);margin-top:8px}
+
+.play{background:#221d47}
+.split{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:32px 72px;align-items:start}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:40px}
+.play .shot{margin-block:40px 48px}
+.play .dim{color:#c9c5e6}
+.play p+p{margin-top:16px}
+dl{margin:0;display:grid;gap:0}
+dl div{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:11px 0;border-bottom:1px solid #ffffff24}
+dt{color:#dcd9f2}
+dd{margin:0;text-align:right;white-space:nowrap}
+kbd{display:inline-block;font-family:inherit;font-size:14px;font-weight:600;line-height:1;padding:7px 10px;border-radius:7px;background:#0d1420;min-width:32px;text-align:center}
+
+#colours{background:color-mix(in srgb,var(--accent) 16%,var(--bg))}
+#install .btn{background:var(--accent)}
+#install .btn:hover{background:var(--ink)}
+fieldset{border:0;padding:0;margin:0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+legend{padding:0;margin-bottom:16px;color:var(--dim)}
+label{display:block;cursor:pointer;text-align:center;font-size:15px}
+label input{position:absolute;opacity:0}
+label span{display:block;height:84px;border-radius:14px;background:var(--c);margin-bottom:8px}
+label input:checked+span{box-shadow:0 0 0 4px var(--bg),0 0 0 7px var(--c)}
+.links{margin-top:20px;display:grid;gap:16px}
+
+.get{background:var(--panel)}
+ol{margin:0;padding:0;list-style:none;display:grid;gap:26px}
+li p{color:var(--dim);margin-top:4px}
+.note{margin-top:32px;display:grid;gap:14px}
+footer{padding:40px max(5vw,20px);color:var(--dim);font-size:15px}
+footer .in{display:grid;gap:16px}
+footer nav{flex-wrap:wrap;padding:0}
+footer p{max-width:90ch}
+
+@media(max-width:900px){.moon{right:-90px;opacity:.6}.feat{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){.pair{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){
+  .feat{grid-template-columns:minmax(0,1fr);gap:28px}
+  .hero nav a:not(.brand):not(.keep){display:none}
+  .moon{top:70px;opacity:.5}
+  .lead{padding-block:72px 48px;min-height:0}
+  .lead p{font-size:18px}
+  fieldset{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .shot{border-radius:8px}
+}
+</style>
+</head>
+<body>
+<header class="band hero">
+  <div class="stars" aria-hidden="true"></div>
+  <div class="moon" aria-hidden="true"></div>
+  <svg class="ridges" viewBox="0 0 1600 400" preserveAspectRatio="none" aria-hidden="true">
+    <path fill="#4b4590" d="M0 400L0 124L10 116L20 101L30 92L40 89L50 92L60 86L70 86L80 92L90 86L100 83L110 92L120 92L130 96L140 96L150 88L160 89L170 89L180 77L190 69L200 69L210 73L220 84L230 87L240 83L250 84L260 88L270 91L280 98L290 108L300 128L310 127L320 137L330 144L340 148L350 143L360 144L370 147L380 147L390 157L400 171L410 162L420 153L430 156L440 147L450 155L460 163L470 163L480 161L490 167L500 165L510 164L520 171L530 176L540 189L550 192L560 185L570 186L580 180L590 177L600 180L610 172L620 171L630 179L640 181L650 186L660 181L670 175L680 175L690 176L700 165L710 158L720 142L730 145L740 145L750 150L760 157L770 151L780 155L790 157L800 171L810 177L820 173L830 174L840 182L850 190L860 193L870 185L880 183L890 183L900 175L910 166L920 155L930 141L940 132L950 125L960 126L970 134L980 137L990 143L1000 160L1010 157L1020 161L1030 171L1040 180L1050 178L1060 166L1070 171L1080 172L1090 171L1100 176L1110 177L1120 167L1130 157L1140 154L1150 148L1160 155L1170 154L1180 159L1190 159L1200 160L1210 156L1220 162L1230 160L1240 165L1250 152L1260 141L1270 137L1280 131L1290 132L1300 142L1310 141L1320 143L1330 136L1340 121L1350 124L1360 115L1370 118L1380 117L1390 117L1400 112L1410 101L1420 89L1430 81L1440 82L1450 78L1460 86L1470 83L1480 93L1490 93L1500 83L1510 87L1520 86L1530 94L1540 91L1550 93L1560 106L1570 122L1580 134L1590 137L1600 140L1600 400Z"/>
+    <path fill="#302d63" d="M0 400L0 238L10 237L20 242L30 238L40 242L50 248L60 248L70 241L80 241L90 244L100 244L110 250L120 255L130 251L140 251L150 258L160 261L170 250L180 247L190 240L200 238L210 240L220 242L230 237L240 240L250 236L260 227L270 222L280 222L290 211L300 205L310 197L320 197L330 211L340 224L350 230L360 238L370 243L380 246L390 249L400 250L410 256L420 256L430 264L440 265L450 267L460 267L470 260L480 257L490 260L500 264L510 268L520 276L530 275L540 282L550 282L560 282L570 279L580 272L590 268L600 270L610 267L620 267L630 264L640 265L650 269L660 269L670 266L680 264L690 264L700 262L710 257L720 248L730 250L740 254L750 253L760 247L770 248L780 242L790 238L800 241L810 243L820 237L830 236L840 231L850 224L860 224L870 223L880 223L890 218L900 210L910 212L920 208L930 198L940 190L950 182L960 173L970 181L980 184L990 186L1000 184L1010 200L1020 208L1030 214L1040 221L1050 227L1060 230L1070 229L1080 232L1090 237L1100 237L1110 235L1120 228L1130 224L1140 218L1150 218L1160 214L1170 213L1180 216L1190 225L1200 228L1210 231L1220 227L1230 231L1240 227L1250 224L1260 220L1270 222L1280 220L1290 220L1300 224L1310 233L1320 236L1330 243L1340 244L1350 248L1360 254L1370 253L1380 257L1390 257L1400 257L1410 261L1420 266L1430 272L1440 275L1450 272L1460 269L1470 265L1480 268L1490 269L1500 264L1510 254L1520 250L1530 255L1540 255L1550 247L1560 244L1570 241L1580 241L1590 242L1600 239L1600 400Z"/>
+    <path fill="#171a36" d="M0 400L0 275L10 279L20 282L30 289L40 292L50 293L60 297L70 296L80 293L90 297L100 299L110 299L120 296L130 297L140 300L150 304L160 309L170 310L180 306L190 304L200 304L210 299L220 290L230 289L240 284L250 283L260 286L270 286L280 289L290 288L300 285L310 279L320 275L330 277L340 283L350 285L360 283L370 285L380 287L390 290L400 290L410 288L420 289L430 289L440 290L450 289L460 286L470 285L480 288L490 287L500 289L510 289L520 288L530 295L540 298L550 301L560 300L570 296L580 297L590 299L600 301L610 304L620 304L630 303L640 301L650 302L660 302L670 306L680 312L690 311L700 315L710 317L720 323L730 322L740 326L750 331L760 335L770 338L780 341L790 342L800 343L810 338L820 337L830 334L840 334L850 334L860 337L870 341L880 343L890 344L900 341L910 342L920 338L930 329L940 323L950 317L960 316L970 318L980 315L990 312L1000 310L1010 308L1020 303L1030 303L1040 304L1050 301L1060 299L1070 297L1080 294L1090 291L1100 289L1110 289L1120 288L1130 287L1140 291L1150 296L1160 299L1170 301L1180 299L1190 297L1200 299L1210 302L1220 305L1230 310L1240 312L1250 314L1260 317L1270 319L1280 324L1290 319L1300 318L1310 317L1320 315L1330 310L1340 311L1350 310L1360 306L1370 305L1380 302L1390 305L1400 305L1410 303L1420 298L1430 298L1440 297L1450 298L1460 300L1470 300L1480 299L1490 305L1500 310L1510 317L1520 318L1530 320L1540 318L1550 316L1560 317L1570 319L1580 318L1590 317L1600 313L1600 400Z"/>
+  </svg>
+  <div class="in">
+    <nav aria-label="Main">
+      <a class="brand" href="#top" id="top"><svg viewBox="15 13 37 38" aria-hidden="true"><g stroke-width="12" stroke-linecap="round" fill="none"><path d="M21 20v24" stroke="#68ead1" stroke-width="9"/><path d="M34 20h13" stroke="#83bdfb" stroke-width="9"/><path d="M34 34h6" stroke="#a28aff" stroke-width="9"/></g></svg>FYNVI</a>
+      <a href="#features">Features</a>
+      <a href="#playback">Playback</a>
+      <a href="#install">Install</a>
+      <a class="keep" href="https://github.com/Eggbert76/Fynvi-Jellyfin">GitHub</a>
+    </nav>
+    <div class="lead">
+      <h1>Your Jellyfin library, in a proper Windows app</h1>
+      <p>Fynvi is a free, open-source desktop client written in Rust. Browse your server and play it back with mpv, all in one window.</p>
+      <div class="go">
+        <a class="btn" href="https://github.com/Eggbert76/Fynvi-Jellyfin/releases/latest">Download for Windows</a>
+        <a class="btn alt" href="https://github.com/Eggbert76/Fynvi-Jellyfin">View the source</a>
+      </div>
+      <p class="small">Windows 10 (1809 or later) or Windows 11, 64-bit. You need your own Jellyfin server.</p>
+    </div>
+    <figure>
+      <img class="shot" src="home.webp" width="1600" height="900" alt="Fynvi home screen with a large spotlight title above the Continue watching and Next up rows">
+      <figcaption>Fynvi 4.4. The titles and artwork in these pictures are made up for demonstration.</figcaption>
+    </figure>
+  </div>
+</header>
+
+<main>
+<section class="band" id="features">
+  <div class="in">
+    <h2>Find something to watch</h2>
+    <div class="pair">
+      <img class="shot" loading="lazy" src="library.webp" width="1600" height="900" alt="Movies page showing two rows of film posters">
+      <img class="shot" loading="lazy" src="title.webp" width="1600" height="900" alt="Series page with artwork, a resume button, a season picker and a row of episodes">
+    </div>
+    <div class="feat">
+      <div><h3>A home screen that moves</h3><p>The spotlight plays muted previews of titles from your library, above Continue watching, recent additions and recommendations.</p></div>
+      <div><h3>Pick up where you left off</h3><p>Resume a film or episode straight from its card. Each one shows how many minutes are left.</p></div>
+      <div><h3>Request what's missing</h3><p>Connect Seerr to see what's trending and request films or seasons without leaving Fynvi.</p></div>
+      <div><h3>Keep Trakt up to date</h3><p>Open your Trakt watchlist and recommendations, and scrobble what you play if you want to.</p></div>
+      <div><h3>Use it from the sofa</h3><p>Cinema Mode enlarges cards and text, and an Xbox-style controller can browse and control playback.</p></div>
+      <div><h3>See who's watching</h3><p>Server activity lists current streams with their progress and playback method. Administrators can open the Jellyfin dashboard too.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band play" id="playback">
+  <div class="in">
+    <h2>Playback is built in</h2>
+    <img class="shot" loading="lazy" src="player.webp" width="1528" height="857" alt="A film playing in Fynvi with controls for the timeline, finish time, skip, pause, volume, audio, subtitles, picture-in-picture and fullscreen">
+    <div class="split">
+      <div>
+        <p>Fynvi plays video through libmpv, so there is no second player to install. It asks for Direct Play first and falls back to remuxing or transcoding when your server offers them.</p>
+        <p class="dim">The controls show when you'll finish, then slide away. Shrink the video into an always-on-top window, switch audio and subtitle tracks as you watch, or let the next episode start after a short countdown.</p>
+        <p class="dim">Timeline thumbnails and intro skipping appear when your server provides the data.</p>
+      </div>
+      <dl>
+        <div><dt>Play or pause</dt><dd><kbd>Space</kbd></dd></div>
+        <div><dt>Skip ten seconds</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+        <div><dt>Fullscreen</dt><dd><kbd>F</kbd></dd></div>
+        <div><dt>Picture-in-picture</dt><dd><kbd>P</kbd></dd></div>
+        <div><dt>Skip intro, recap or credits</dt><dd><kbd>S</kbd></dd></div>
+        <div><dt>Playback statistics</dt><dd><kbd>I</kbd></dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="colours">
+  <div class="in split">
+    <div>
+      <h2>Make it your colour</h2>
+      <div class="links">
+        <p>Fynvi has five themes, called Obsidian, Aurora, Ember, Midnight and Sakura, and six accent colours. Pick an accent here and this page changes with it.</p>
+        <p class="dim">You can also turn on reduced motion or reduced transparency in Settings.</p>
+      </div>
+    </div>
+    <fieldset>
+      <legend>Accent colour</legend>
+      <label style="--c:#68ead1"><input type="radio" name="accent" id="mint" checked><span></span>Mint</label>
+      <label style="--c:#b69bff"><input type="radio" name="accent" id="lilac"><span></span>Lilac</label>
+      <label style="--c:#7dcaff"><input type="radio" name="accent" id="ice"><span></span>Ice</label>
+      <label style="--c:#ffb981"><input type="radio" name="accent" id="amber"><span></span>Amber</label>
+      <label style="--c:#ff92b8"><input type="radio" name="accent" id="rose"><span></span>Rose</label>
+      <label style="--c:#e1e4ed"><input type="radio" name="accent" id="silver"><span></span>Silver</label>
+    </fieldset>
+  </div>
+</section>
+
+<section class="band get" id="install">
+  <div class="in split">
+    <div>
+      <h2>Install Fynvi</h2>
+      <div class="note">
+        <p>Windows may warn you about an unknown publisher, because the installer doesn't have a Windows code-signing certificate. Each release includes a SHA-256 checksum so you can check your download.</p>
+        <p class="dim">Your sign-in is encrypted by Windows, and Fynvi never saves your password to disk.</p>
+        <p class="dim">Screen-reader support isn't complete yet.</p>
+        <div class="go"><a class="btn" href="https://github.com/Eggbert76/Fynvi-Jellyfin/releases/latest">Download for Windows</a></div>
+      </div>
+    </div>
+    <ol>
+      <li><h3>Get the latest release</h3><p>On the release page, download the file ending in Setup.exe.</p></li>
+      <li><h3>Run the installer</h3><p>Approve the administrator prompt and stay online. Setup downloads and verifies the playback engine and WebView2 for you.</p></li>
+      <li><h3>Connect to your server</h3><p>Enter your Jellyfin address and sign in. Test connection tells you whether Fynvi can reach it.</p></li>
+      <li><h3>Coming from Luma?</h3><p>Fynvi is Luma's new name. Your profile carries over, but uninstall any old MSI version first.</p></li>
+    </ol>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="in">
+    <nav aria-label="Project">
+      <a href="https://github.com/Eggbert76/Fynvi-Jellyfin/blob/main/USER-GUIDE.md">User guide</a>
+      <a href="https://github.com/Eggbert76/Fynvi-Jellyfin/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/Eggbert76/Fynvi-Jellyfin/issues/new/choose">Report a bug</a>
+      <a href="https://github.com/Eggbert76/Fynvi-Jellyfin/blob/main/CONTRIBUTING.md">Contribute</a>
+      <a href="https://github.com/Eggbert76/Fynvi-Jellyfin/blob/main/LICENSE">GPL-3.0 licence</a>
+    </nav>
+    <p>Fynvi is an independent project and isn't affiliated with Jellyfin. It doesn't provide media or a hosted server.</p>
+  </div>
+</footer>
+</body>
+</html>

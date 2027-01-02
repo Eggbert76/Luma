@@ -47,13 +47,17 @@ fn unwatched_counts_are_user_specific_and_only_for_series_or_seasons() {
         assert_eq!(unwatched_count(&item), None);
     }
 }
+/// Jellyfin Web, the dashboard and Seerr share one Windows component.
+pub const WEB_MISSING: &str =
+    "Web pages can't open because Microsoft Edge WebView2 is missing. Run the Fynvi installer again to add it.";
+const NO_TITLES: &str = "No titles found.";
 pub enum Msg {
     Poster(u64, String),
     Link(u64, String),
     Service(u64, u64, Res<services::Reply>),
     Progress(u64, usize),
     Method(String),
-    Downloaded(u64, Option<update::Download>),
+    Downloaded(u64, Res<update::Download>),
     DashboardAccess(u64, Res<bool>),
     PublicUpdate(u64, Res<(String, bool)>),
     Activity(u64, Res<activity::Snapshot>),
@@ -63,6 +67,7 @@ pub enum Msg {
     TrackChoice(bool, String),
     Mixer(i32, bool, i64, i64),
     Ended,
+    Reconnecting,
     PlaybackData(String, Value),
     Sheet(String, i64, Vec<u8>),
     More(u64, Value),
@@ -73,7 +78,7 @@ pub enum Msg {
     Login(u64, Res<Api>),
     Connection(u64, Res<()>),
     Data(u64, Res<Vec<Section>>),
-    Art(u64, String, Vec<u8>),
+    Art(u64, String, Option<Image>),
     Time(i64, i64, bool),
     Done(Res<()>),
     SyncFailed,
@@ -92,6 +97,9 @@ pub enum Act {
     Transparency,
     HomeOrder,
     SubtitleLanguage,
+    /// A value picked from the menu of a setting.
+    Choose(&'static str, i64),
+    InstallUpdate,
     ActivityRefresh,
     ActivityPage(i32),
     Dashboard,
@@ -146,6 +154,18 @@ pub struct HeroCache {
     hits: Vec<(Box4, Act)>,
     previous: Option<(window::Surface, std::time::Instant)>,
 }
+/// An artwork download in progress. Dropping it from `Ui::art_jobs` frees its
+/// slot at once; its thread ends when the network call returns.
+pub struct ArtJob {
+    pub id: u64,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+/// A title page's artwork and gradients, composed once in window coordinates.
+pub struct TitleBackdrop {
+    pub(crate) surface: window::Surface,
+    // Artwork key, whether it is loaded, hue, theme base and geometry.
+    key: (String, bool, u32, u32, [i32; 7]),
+}
 pub struct Ui {
     pub activity: activity::Activity,
     pub quick: bool,
@@ -153,6 +173,7 @@ pub struct Ui {
     pub hub: hub::Hub,
     pub reels: Vec<(String, String)>,
     pub hero_cache: Option<HeroCache>,
+    pub title_backdrop: Option<TitleBackdrop>,
     pub scroll_clock: Option<std::time::Instant>,
     pub(crate) scroll_motion: ScrollMotion,
     pub web_home: Option<web::Web>,
@@ -180,6 +201,9 @@ pub struct Ui {
     pub busy: bool,
     pub load_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub key_focus: Option<Box4>,
+    pub focus: focus::Focus,
+    /// The message in `status` is about playback that could not start.
+    pub play_failed: bool,
     pub status: String,
     pub mouse: (i32, i32),
     pub hits: Vec<(Box4, Act)>,
@@ -188,7 +212,10 @@ pub struct Ui {
     pub art_retry: HashMap<String, std::time::Instant>,
     pub art_retry_visible: Option<std::time::Instant>,
     pub gen: u64,
-    pub jobs: usize,
+    pub art_jobs: HashMap<String, ArtJob>,
+    pub art_serial: u64,
+    /// Missing artwork drawn this frame, in drawing order, with its size.
+    pub art_wanted: Vec<(String, (i32, i32, bool))>,
     pub sky: Image,
 }
 pub unsafe fn read(h: HWND) -> String {
@@ -265,6 +292,9 @@ impl Ui {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.gen = self.gen.wrapping_add(1);
+        for (_, job) in self.art_jobs.drain() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.art.retain(|_, img| img.is_some());
         self.art_retry.clear();
         self.art_retry_visible = None;
@@ -341,6 +371,7 @@ impl Ui {
             return;
         };
         let (generation, cancel) = self.begin_load();
+        timing::mark("load_start", 0);
         api.cancel = Some(cancel);
         self.art.retain(|_, img| img.is_some());
         self.status = "Loading from Jellyfin…".into();
@@ -374,123 +405,6 @@ impl Ui {
             }
             let _ = tx.send(Msg::Data(generation, data));
         });
-    }
-    pub fn focus_order(&self, width: i32, height: i32) -> Vec<Box4> {
-        let mut rects: Vec<_> = self
-            .hits
-            .iter()
-            .filter_map(|(r, a)| {
-                let center = (r[0] + r[2] / 2, r[1] + r[3] / 2);
-                let allowed = !self.busy
-                    || matches!(
-                        a,
-                        Act::CancelLoad
-                            | Act::Back
-                            | Act::Go(_)
-                            | Act::Search
-                            | Act::Reload
-                            | Act::Logout
-                    );
-                (allowed
-                    && r[2] > 0
-                    && r[3] > 0
-                    && center.0 >= 0
-                    && center.0 < width
-                    && center.1 >= 0
-                    && center.1 < height)
-                    .then_some(*r)
-            })
-            .collect();
-        rects.sort_by_key(|r| (r[1], r[0]));
-        rects.dedup();
-        rects
-    }
-    pub unsafe fn focus_step(&mut self, h: HWND, reverse: bool) {
-        let mut rc = RECT::default();
-        GetClientRect(h, &mut rc);
-        let order = self.focus_order(rc.right, rc.bottom);
-        let login = self.api.is_none() && self.hub.editing.is_empty();
-        let current = GetFocus();
-        let input = self
-            .edits
-            .iter()
-            .position(|e| *e == current && IsWindowVisible(*e) != 0);
-        if self.settings && !self.hub.editing.is_empty() {
-            let index = self
-                .key_focus
-                .and_then(|r| order.iter().position(|o| *o == r));
-            if index.is_some_and(|i| {
-                if reverse {
-                    i == 0
-                } else {
-                    i + 1 == order.len()
-                }
-            }) {
-                self.key_focus = None;
-                SetFocus(self.edits[0]);
-                return;
-            }
-        }
-        if login && !self.busy {
-            if let Some(i) = input.filter(|i| *i < 3) {
-                if (!reverse && i < 2) || (reverse && i > 0) {
-                    SetFocus(self.edits[if reverse { i - 1 } else { i + 1 }]);
-                    self.key_focus = None;
-                    return;
-                }
-            }
-        }
-        if order.is_empty() {
-            self.key_focus = None;
-            return;
-        }
-        let index = self
-            .key_focus
-            .and_then(|r| order.iter().position(|other| *other == r));
-        if login
-            && !self.busy
-            && index.is_some_and(|i| (!reverse && i + 1 == order.len()) || (reverse && i == 0))
-        {
-            self.key_focus = None;
-            SetFocus(self.edits[if reverse { 2 } else { 0 }]);
-            return;
-        }
-        let next = match index {
-            Some(i) if reverse => (i + order.len() - 1) % order.len(),
-            Some(i) => (i + 1) % order.len(),
-            None if reverse => order.len() - 1,
-            None => 0,
-        };
-        SetFocus(h);
-        self.key_focus = Some(order[next]);
-    }
-    pub unsafe fn activate_focus(&mut self) -> bool {
-        let Some(rect) = self.key_focus.take() else {
-            return false;
-        };
-        if let Some((_, act)) = self.hits.iter().rev().find(|(r, _)| *r == rect).cloned() {
-            self.action(act);
-            true
-        } else {
-            false
-        }
-    }
-    pub unsafe fn draw_focus(&mut self, d: &Brush, width: i32, height: i32) {
-        if let Some(r) = self.key_focus {
-            if !self.focus_order(width, height).contains(&r) {
-                self.key_focus = None;
-                return;
-            }
-            let [x, y, a, b] = r;
-            for r in [
-                [x - 2, y - 2, a + 4, 2],
-                [x - 2, y + b, a + 4, 2],
-                [x - 2, y, 2, b],
-                [x + a, y, 2, b],
-            ] {
-                d.panel(r, FG, 0);
-            }
-        }
     }
     pub unsafe fn action(&mut self, act: Act) {
         self.key_focus = None;
@@ -530,9 +444,12 @@ impl Ui {
         }
         if self.quick && !matches!(act, Act::Focus) {
             self.quick = false;
-            if matches!(act, Act::Back) {
+            if !matches!(act, Act::Search) {
+                // The text was for finding a command.
                 SetWindowTextW(self.edits[3], w("").as_ptr());
                 SetFocus(GetParent(self.edits[3]));
+            }
+            if matches!(act, Act::Back) {
                 return;
             }
         }
@@ -665,6 +582,7 @@ impl Ui {
         self.key_focus = None;
         let tx = self.tx.clone();
         self.status.clear();
+        self.play_failed = false;
         if self.hub.pending.is_some() && !matches!(act, Act::PlayNext | Act::CancelNext) {
             self.hub.pending = None;
             self.hub.ctx.queue.clear();
@@ -706,7 +624,9 @@ impl Ui {
             | Act::Welcome(_)
             | Act::Transparency
             | Act::HomeOrder
-            | Act::SubtitleLanguage => {}
+            | Act::SubtitleLanguage
+            | Act::Choose(..)
+            | Act::InstallUpdate => {}
             Act::WebHome => {
                 if self.settings {
                     self.settings_state.invalidate();
@@ -718,14 +638,14 @@ impl Ui {
                         self.spotlight = None;
                         let parent = GetParent(self.edits[0]);
                         let mut rect = RECT::default();
-                        GetClientRect(parent, &mut rect);
+                        scale::client(parent, &mut rect);
                         self.web_home = web::Web::home(
                             parent,
                             &api.base,
                             [0, 46, rect.right, rect.bottom - 46],
                         );
                         if self.web_home.is_none() {
-                            self.status = "Could not load WebView2 for Jellyfin Web.".into();
+                            self.status = WEB_MISSING.into();
                         }
                     }
                 } else {
@@ -790,8 +710,13 @@ impl Ui {
                 self.action(Act::Play(p))
             }
             Act::Look(i) => {
+                // Each theme brings its accent, unless another one was chosen.
+                const PAIRED: [i64; 5] = [5, 0, 3, 2, 4];
+                let old = style::look();
+                if num(&self.hub.config, "colour") == PAIRED[old] {
+                    self.hub.config["colour"] = json!(PAIRED[i]);
+                }
                 self.hub.config["theme"] = json!(i);
-                self.hub.config["colour"] = json!([5, 0, 3, 2, 4][i]);
                 style::apply(&self.hub.config);
                 self.hub.save();
                 self.hub
@@ -936,6 +861,8 @@ impl Ui {
                     self.hub.end_detail_load();
                     if let Some(old) = self.hub.history.pop() {
                         self.show_detail(old)
+                    } else {
+                        self.key_focus = self.focus.origin.take();
                     }
                 } else if self.stack.len() > 1 {
                     self.stack.pop();
@@ -982,17 +909,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             Act::Bio => {
                 if let Some(v) = &self.detail {
                     let bio = txt(v, "Overview");
-                    MessageBoxW(
-                        GetParent(self.edits[0]),
-                        w(if bio.is_empty() {
-                            "No biography supplied by Jellyfin."
-                        } else {
-                            bio
-                        })
-                        .as_ptr(),
-                        w(txt(v, "Name")).as_ptr(),
-                        MB_OK,
-                    );
+                    let text = if bio.is_empty() {
+                        "Jellyfin has no biography for this person."
+                    } else {
+                        bio
+                    };
+                    self.hub.ctx.popup = Some(context::Popup::Sheet(context::Sheet::new(
+                        txt(v, "Name"),
+                        text,
+                        vec![("Close", None)],
+                    )));
                 }
             }
             Act::PlayNext => {
@@ -1007,6 +933,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             Act::Play(start) => {
                 if let (Some(a), Some(v)) = (self.api.clone(), self.detail.clone()) {
+                    timing::mark("play_request", 0);
                     self.cancel_load();
                     self.busy = true;
                     let (mut deck, mut port) =
@@ -1015,6 +942,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             Err(e) => {
                                 self.busy = false;
                                 self.status = e;
+                                self.play_failed = true;
                                 return;
                             }
                         };
@@ -1028,16 +956,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     } else {
                         txt(&self.hub.config, "subtitle_memory").to_owned()
                     };
-                    if self.hub.enabled("series_tracks") && !txt(&v, "SeriesId").is_empty() {
+                    deck.prepare(&v, a.clone(), tx.clone());
+                    if self.hub.enabled("series_tracks") {
                         let pref = &self.hub.config["series_tracks_by_user"][hub::key(&a)]
-                            [txt(&v, "SeriesId")];
+                            [deck.track_key()];
                         port.audio_language = txt(pref, "audio").to_owned();
                         if let Some(lang) = pref["sub"].as_str() {
                             port.subtitles = lang != "off";
                             port.subtitle_language = lang.into();
                         }
                     }
-                    deck.prepare(&v, a.clone(), tx.clone());
                     let is_ep = txt(&v, "Type") == "Episode";
                     let poster_id = if is_ep && !txt(&v, "SeriesId").is_empty() {
                         txt(&v, "SeriesId")
@@ -1155,16 +1083,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 }
                 Msg::TrackChoice(audio, lang) => {
                     if let (Some(d), Some(api)) = (&self.deck, &self.api) {
-                        let series = &d.controls.series;
-                        if self.hub.enabled("series_tracks") && !series.is_empty() {
+                        if self.hub.enabled("series_tracks") {
                             self.hub.config["series_tracks_by_user"][hub::key(api)]
-                                [series.as_str()][if audio { "audio" } else { "sub" }] =
-                                json!(lang);
-                            self.hub.save();
-                        } else if !audio && lang != "off" {
-                            self.hub.config["subtitle_memory"] = json!(lang);
-                            self.hub.save();
+                                [d.track_key()][if audio { "audio" } else { "sub" }] = json!(lang);
                         }
+                        // Outside a series, a language also becomes the default.
+                        if (d.controls.series.is_empty() || !self.hub.enabled("series_tracks"))
+                            && !audio
+                            && lang != "off"
+                        {
+                            self.hub.config["subtitle_memory"] = json!(lang);
+                        }
+                        self.hub.save();
                     }
                 }
                 Msg::DashboardAccess(serial, result) => self.dashboard_result(serial, result),
@@ -1183,13 +1113,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     if serial == s.serial && s.downloading {
                         s.downloading = false;
                         s.checking = false;
-                        s.update_status = if file.is_some() {
-                            "Installer verified. Select Install to start setup."
-                        } else {
-                            "Verified publisher signature unavailable or download failed. Use View release."
-                        }
-                        .into();
-                        s.downloaded = file;
+                        s.update_failed = file.is_err();
+                        s.update_status = match &file {
+                            Ok(_) => "Installer verified. Select Install to start setup.".into(),
+                            Err(reason) => reason.clone(),
+                        };
+                        s.downloaded = file.ok();
                     }
                 }
                 Msg::PublicUpdate(serial, result) => self.settings_update_result(serial, result),
@@ -1234,8 +1163,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         result => {
                             self.status = result
                                 .err()
-                                .unwrap_or_else(|| "No unwatched films found".into());
-                            self.hub.fx.toast(&self.status);
+                                .unwrap_or_else(|| "No unwatched films found.".into());
                         }
                     }
                 }
@@ -1259,25 +1187,20 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     Err(e) => self.status = e,
                 },
                 Msg::Fav(_, _, _) => {}
-                Msg::Art(g, key, bytes) => {
-                    self.jobs = self.jobs.saturating_sub(1);
-                    if g == self.gen {
-                        let logo = key.contains("/Images/Logo?");
-                        let had_bytes = !bytes.is_empty();
-                        let image = Image::decode(bytes, logo);
-                        if !logo && image.is_some() && !self.scrolling() && !style::reduced() {
-                            self.art_fades
-                                .insert(key.clone(), std::time::Instant::now());
-                        }
+                Msg::Art(id, key, image) => {
+                    if self.art_jobs.get(&key).is_some_and(|job| job.id == id) {
+                        self.art_jobs.remove(&key);
                         if image.is_some() {
+                            if !key.contains("/Images/Logo?")
+                                && !self.scrolling()
+                                && !style::reduced()
+                            {
+                                self.art_fades
+                                    .insert(key.clone(), std::time::Instant::now());
+                            }
                             self.art_retry.remove(&key);
                             self.art.insert(key, image);
                         } else {
-                            if had_bytes {
-                                if let Some(api) = self.api.as_ref() {
-                                    hub::invalidate_artwork(api, &key);
-                                }
-                            }
                             self.art.remove(&key);
                             self.art_retry.insert(
                                 key,
@@ -1296,9 +1219,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             }
                         }
                         self.trim_art();
-                        if self.scrolling() {
-                            break;
-                        }
                     }
                 }
                 Msg::Connection(g, result) => {
@@ -1346,6 +1266,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         self.busy = false;
                         self.limit = self.limit.max(self.scroll);
                         self.status.clear();
+                        timing::mark("load_cached", 0);
                         self.sections = rows;
                         self.feature = 0;
                     }
@@ -1356,6 +1277,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     }
                     self.busy = false;
                     self.status.clear();
+                    let code = if result.is_ok() {
+                        "load_done"
+                    } else {
+                        "load_failed"
+                    };
+                    timing::mark(code, 0);
                     match result {
                         Ok(rows) => {
                             if self.sections.is_empty()
@@ -1405,7 +1332,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                                 });
                             }
                             if self.sections.iter().all(|s| s.1.is_empty()) {
-                                self.status = "No titles found.".into()
+                                self.status = NO_TITLES.into()
                             }
                         }
                         Err(e) => {
@@ -1439,6 +1366,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         d.sheet(id, n, b)
                     }
                 }
+                Msg::Reconnecting => {
+                    if let Some(d) = &mut self.deck {
+                        d.controls.reconnecting = true;
+                        d.ready = false;
+                        d.motion();
+                    }
+                }
                 Msg::Ended => {
                     if let Some(d) = &mut self.deck {
                         d.controls.ended = true
@@ -1467,6 +1401,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             }
                         }
                         d.ready = true;
+                        d.controls.reconnecting = false;
                         d.auto_skip(
                             self.hub.enabled("auto_intro"),
                             self.hub.enabled("auto_credits"),
@@ -1534,6 +1469,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         Err(e) => {
                             crate::diagnostics::event("playback_failed");
                             self.status = e;
+                            self.play_failed = true;
                         }
                     }
                 }
@@ -1626,10 +1562,16 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         // use spare capacity and never take all five normal artwork slots.
         if let Some(online) = online.filter(|k| !self.art.contains_key(k)) {
             if (self.art.contains_key(&local) || self.art_retry.contains_key(&local))
-                && self.jobs < 2
+                && self.art_jobs.len()
+                    + self
+                        .art_wanted
+                        .iter()
+                        .filter(|(k, _)| !self.art_jobs.contains_key(k))
+                        .count()
+                    < 2
                 && !self.scrolling()
             {
-                self.request_art(online);
+                self.request_art(online, r, resume);
             }
         }
     }
@@ -1670,19 +1612,20 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
     }
     unsafe fn card_image(&mut self, d: &Brush, r: Box4, key: String, resume: bool) {
-        if let Some(img) = self.art.get(&key) {
-            if let Some(img) = img {
-                let alpha = self.art_fades.get(&key).map_or(255, |t| {
-                    (255. * (t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)) as u8
-                });
-                img.show_card_alpha(d.0, r, resume, alpha);
-            }
+        if let Some(Some(img)) = self.art.get(&key) {
+            let alpha = self.art_fades.get(&key).map_or(255, |t| {
+                (255. * (t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)) as u8
+            });
+            img.show_card_alpha(d.0, r, resume, alpha);
             return;
         }
-        self.request_art(key);
+        self.request_art(key, r, resume);
     }
-    fn request_art(&mut self, key: String) {
-        if self.jobs >= 5 || self.art.contains_key(&key) {
+    /// Ask for artwork drawn this frame. `start_art` decides what loads now.
+    pub(crate) fn request_art(&mut self, key: String, [_, _, w, h]: Box4, resume: bool) {
+        if matches!(self.art.get(&key), Some(Some(_)))
+            || self.art_wanted.iter().any(|(k, _)| *k == key)
+        {
             return;
         }
         if let Some(retry) = self.art_retry.get(&key).copied() {
@@ -1693,22 +1636,66 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             self.art_retry.remove(&key);
         }
-        let tx = self.tx.clone();
-        let Some(mut api) = self.api.clone() else {
-            return;
-        };
-        api.cancel = self.load_cancel.clone();
-        let g = self.gen;
-        self.jobs += 1;
-        self.art.insert(key.clone(), None);
-        thread::spawn(move || {
-            let bytes = hub::artwork(&api, &key);
-            let _ = tx.send(Msg::Art(g, key, bytes));
-        });
+        self.art_wanted.push((key, (w, h, resume)));
+    }
+    /// Load what the finished frame was missing, five at a time in drawing
+    /// order. Downloads the frame no longer shows give up their slots.
+    pub(crate) fn start_art(&mut self) {
+        let wanted = std::mem::take(&mut self.art_wanted);
+        for (key, size) in &wanted {
+            // A placeholder without a job belongs to a test fixture.
+            if self.art.contains_key(key) {
+                continue;
+            }
+            if self.art_jobs.len() >= 5 {
+                let stale = self
+                    .art_jobs
+                    .keys()
+                    .find(|k| !wanted.iter().any(|(w, _)| w == *k))
+                    .cloned();
+                let Some(stale) = stale else { return };
+                if let Some(job) = self.art_jobs.remove(&stale) {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.art.remove(&stale);
+            }
+            let Some(mut api) = self.api.clone() else {
+                return;
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            api.cancel = Some(cancel.clone());
+            self.art_serial += 1;
+            let id = self.art_serial;
+            self.art_jobs.insert(key.clone(), ArtJob { id, cancel });
+            self.art.insert(key.clone(), None);
+            let (tx, key, size) = (self.tx.clone(), key.clone(), *size);
+            thread::spawn(move || {
+                let bytes = hub::artwork(&api, &key);
+                if api.cancelled() {
+                    return;
+                }
+                let found = !bytes.is_empty();
+                let image = unsafe { Image::decode(bytes, key.contains("/Images/Logo?")) };
+                match &image {
+                    Some(image) => unsafe { image.prepare(size) },
+                    None if found => hub::invalidate_artwork(&api, &key),
+                    None => {}
+                }
+                let _ = tx.send(Msg::Art(id, key, image));
+            });
+        }
     }
     pub unsafe fn render(&mut self, d: &Brush, width: i32, height: i32) {
+        self.render_page(d, width, height);
+        self.start_art();
+    }
+    unsafe fn render_page(&mut self, d: &Brush, width: i32, height: i32) {
         self.hits.clear();
+        self.focus_follow();
         self.art_retry_visible = None;
+        if self.detail.is_none() {
+            self.title_backdrop = None;
+        }
         if let Some(t) = self.hub.fx.startup {
             style::splash(d, width, height, t);
             return;
@@ -1841,6 +1828,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             self.settings_view(d, width, height);
             self.hub.fx.finish(d, width, height);
+            self.popup_draw(d, width, height);
             return;
         }
         let signed = self.api.is_some();
@@ -1874,6 +1862,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     (x + 13, y + 158 + i as i32 * 77, 318)
                 };
                 if i != 3 {
+                    d.panel([a - 13, b - 9, c + 26, 42], TRACK, 14);
                     d.panel([a - 12, b - 8, c + 24, 40], PANEL, 12);
                 }
                 let mut rc = RECT::default();
@@ -1883,8 +1872,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     y: rc.top,
                 };
                 ScreenToClient(GetParent(edit), &mut p);
-                if p.x != a || p.y != b || rc.right - rc.left != c {
-                    MoveWindow(edit, a, b, c, 24, 1);
+                let wanted = (scale::px(a), scale::px(b), scale::px(c));
+                if (p.x, p.y, rc.right - rc.left) != wanted {
+                    scale::place(edit, null_mut(), a, b, c, 24, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
             if (IsWindowVisible(edit) != 0) != visible {
@@ -1960,7 +1950,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 if self.status.is_empty() {
                     DIM
                 } else {
-                    0xffb491
+                    ALERT
                 },
                 false,
                 false,
@@ -1988,19 +1978,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 .clamp(if series { 266 } else { 292 }, 840);
             let y = 78;
             self.hero(d, [0, y, width, h], &v, height - y - h);
-            self.extra_panel(d, &v, l, y + h + 12, span, height - y - h - 12);
+            // A message has its own row, clear of Play above and the tabs below.
+            let top = y + h + if self.status.is_empty() { 12 } else { 68 };
+            self.extra_panel(d, &v, l, top, span, height - top);
             ART_ACCENT.set(None);
             self.detail = Some(v);
             if !self.status.is_empty() {
-                d.panel([l, y + h - 55, span, 55], PANEL, 14);
-                d.label(
-                    [l + 20, y + h - 55, span - 40, 55],
-                    &self.status,
-                    17,
-                    0xffb491,
-                    true,
-                    false,
-                );
+                self.status_bar(d, [l, y + h + 8, span, 46]);
             }
         } else {
             let mut yy = if width >= 1800 { 108 } else { 92 };
@@ -2178,7 +2162,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         if yy < 77 || r[1] > height {
                             continue;
                         }
-                        let hot = inside(r, self.mouse) || self.key_focus == Some(r);
+                        let hot = inside(r, self.mouse) || self.focused(r);
                         style::matte(d, r, style::CARD_CORNER, hot);
                         self.poster(d, [l + 8, r[1] + 8, 75, 112], v, false, false);
                         d.label(
@@ -2224,15 +2208,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         continue;
                     }
                     let r = [x, y, cw, line - 22];
-                    let hot = !self.scrolling() && self.mouse.1 >= 77 && inside(r, self.mouse);
-                    let lift = if hot && self.prefs[3] && !style::reduced() {
+                    let focused = self.focused(r);
+                    let over = self.mouse.1 >= 77 && inside(r, self.mouse) && !focused;
+                    let hot = !self.scrolling() && (over || focused);
+                    // Focus has its outline; only the pointer lifts a card.
+                    let lift = if hot && over && self.prefs[3] && !style::reduced() {
                         self.hover_started
                             .map_or(4, |t| card_lift(t.elapsed().as_secs_f32()))
                     } else {
                         0
                     };
                     let (x, y, cw, ch) = (x - lift, y - 2 * lift, cw + 2 * lift, ch + 2 * lift);
-                    if hot {
+                    if hot && over {
                         let id = txt(v, "Id");
                         let glow = *self.hub.fx.glows.entry(id.to_owned()).or_insert_with(|| {
                             let path = format!("/Items/{}/Images/", enc(id));
@@ -2256,7 +2243,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                                         glow,
                                         if n == 2 { 65 } else { 16 },
                                     ),
-                                18 + 2 * n,
+                                style::CARD_CORNER + 2 * n,
                             );
                         }
                     }
@@ -2276,12 +2263,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     let progress = pos(v);
                     if hot && !resume {
                         let fade = (ch / 2).min(148);
-                        let saved = SaveDC(d.0);
-                        let clip = CreateRoundRectRgn(x, y, x + cw + 1, y + ch + 1, 20, 20);
-                        SelectClipRgn(d.0, clip);
+                        let saved = d.round_clip([x, y, cw, ch], style::CARD_CORNER);
                         d.wash([x, y + ch - fade, cw, fade], 0x00050911, 0xff050911, true);
-                        RestoreDC(d.0, saved);
-                        DeleteObject(clip);
+                        d.unclip(saved);
                     }
                     if hot && !resume {
                         if let Some(score) = v["CommunityRating"].as_f64().filter(|n| *n > 0.) {
@@ -2312,7 +2296,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         );
                     }
                     if length > 0 && progress > 0 {
-                        d.panel([x + 10, y + ch - 12, cw - 20, 5], 0x363e48, 5);
+                        d.panel([x + 10, y + ch - 12, cw - 20, 5], TRACK, 5);
                         d.panel(
                             [
                                 x + 10,
@@ -2513,10 +2497,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         h,
                     ],
                     if style::reduced() || self.scrolling() || self.mouse.0 >= width - 18 {
-                        0x444d5e
+                        TRACK
                     } else {
                         style::mix(
-                            0x444d5e,
+                            TRACK,
                             BG,
                             self.hub.fx.scroll_mark.map_or(0, |t| {
                                 ((t.elapsed().as_millis().saturating_sub(1220) * 100 / 230)
@@ -2528,54 +2512,52 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 )
             }
             if !self.status.is_empty() {
-                let l = if library.is_some() { l + 10 } else { l };
-                let top = if library.is_some() { 162 } else { 115 };
-                d.label([l, top, span, 44], &self.status, 21, DIM, false, false);
-                if self.busy {
-                    self.button(
-                        d,
-                        [l, top + 45, 140, 36],
-                        "Cancel load",
-                        Act::CancelLoad,
-                        false,
-                    );
-                    for i in 0..4 {
-                        style::shimmer(d, [l + i * (span / 4), top + 95, span / 4 - 14, span / 6])
-                    }
-                } else if self.sections.iter().all(|(_, items)| items.is_empty()) {
-                    if self.status == "No titles found." {
-                        if let Some(name) = library {
-                            let filtered = self.hub.config["library"][name]
-                                .as_object()
-                                .is_some_and(|c| !c.is_empty());
-                            if filtered {
-                                self.button(
-                                    d,
-                                    [l, top + 45, 166, 40],
-                                    "Reset filters",
-                                    Act::Pick("clear"),
-                                    true,
-                                );
-                            } else {
-                                self.button(
-                                    d,
-                                    [l, top + 45, 166, 40],
-                                    "Refresh library",
-                                    Act::Reload,
-                                    false,
-                                );
-                            }
-                        } else {
-                            self.button(
-                                d,
-                                [l, top + 45, 150, 40],
-                                "Back to Home",
-                                Act::Go(Page::Home),
-                                false,
-                            );
-                        }
+                let bare = self.sections.iter().all(|(_, items)| items.is_empty());
+                if !bare {
+                    self.status_bar(d, [l, height - 62, span.min(720), 46]);
+                } else {
+                    let heading = match &page {
+                        Page::Home => "Home",
+                        Page::Browse(n, ..) | Page::Series(_, n) => n,
+                    };
+                    let top = if width >= 1800 { 108 } else { 92 };
+                    let size = if width > 2050 { 34 } else { 26 };
+                    d.label([l, top, span - 145, 42], heading, size, FG, true, false);
+                    let top = top + if width > 2050 { 66 } else { 52 };
+                    let filtered = library.map(|n| self.active_filters(n)).unwrap_or_default();
+                    let none = self.status == NO_TITLES;
+                    let text = if none && !filtered.is_empty() {
+                        format!("No titles match {}.", filtered.join(", "))
                     } else {
-                        self.button(d, [l, top + 45, 140, 36], "Retry", Act::Reload, false);
+                        self.status.clone()
+                    };
+                    let ink = if self.busy || none { DIM } else { ALERT };
+                    let rows = if d.label_width(&text, 19, false) > span {
+                        2
+                    } else {
+                        1
+                    };
+                    d.paragraph([l, top, span, 25 * rows], &text, 19, ink);
+                    let top = top + 25 * rows + 14;
+                    if self.busy {
+                        let act = Act::CancelLoad;
+                        self.button(d, [l, top, 140, 40], "Cancel load", act, false);
+                        for i in 0..4 {
+                            let card = [l + i * (span / 4), top + 58, span / 4 - 14, span / 6];
+                            style::shimmer(d, card)
+                        }
+                    } else if !none {
+                        self.button(d, [l, top, 140, 40], "Try again", Act::Reload, true);
+                    } else if !filtered.is_empty() {
+                        let act = Act::Pick("clear");
+                        self.button(d, [l, top, 166, 40], "Reset filters", act, true);
+                    } else if library.is_some() {
+                        self.button(d, [l, top, 166, 40], "Refresh library", Act::Reload, false);
+                    } else if !home {
+                        let act = Act::Go(Page::Home);
+                        self.button(d, [l, top, 150, 40], "Back to Home", act, false);
+                    } else {
+                        self.button(d, [l, top, 140, 40], "Refresh", Act::Reload, false);
                     }
                 }
             }
@@ -2595,6 +2577,30 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         if self.quick || self.welcome {
             self.quick_draw(d, width, height);
+        }
+    }
+    /// A message on a page that has content, with what can be done about it.
+    unsafe fn status_bar(&mut self, d: &Brush, [x, y, w, h]: Box4) {
+        style::matte(d, [x, y, w, h], style::CONTROL_CORNER, false);
+        let problem = !self.busy && self.status != CANCELLED;
+        let retry = self.detail.as_ref().filter(|_| self.play_failed).map(pos);
+        let action = match retry {
+            _ if self.busy => Some(("Cancel", Act::CancelLoad)),
+            Some(start) => Some(("Try again", Act::Play(start))),
+            None => None,
+        };
+        let ink = if problem { ALERT } else { FG };
+        let icon = if problem { 0xe7ba } else { 0xe946 };
+        d.glyph([x + 10, y, 30, h], icon, 17, ink);
+        let room = w - 62 - if action.is_some() { 122 } else { 0 };
+        let size = if d.label_width(&self.status, 16, true) > room {
+            14
+        } else {
+            16
+        };
+        d.label([x + 46, y, room, h], &self.status, size, ink, true, false);
+        if let Some((label, act)) = action {
+            self.button(d, [x + w - 122, y + 5, 114, h - 10], label, act, false);
         }
     }
     pub unsafe fn navigation(&mut self, d: &Brush, width: i32, page: &Page) {
@@ -2672,15 +2678,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             ("Home", Act::Go(Page::Home)),
             ("Movies", browse("Movies", "Movie")),
             ("Series", browse("Series", "Series")),
-            (
-                "Favourites",
-                Act::Go(Page::Browse(
-                    "Favourites".into(),
-                    "Filters=IsFavorite&IncludeItemTypes=Movie,Series,Episode&SortBy=SortName"
-                        .into(),
-                    0,
-                )),
-            ),
+            ("Favourites", favourites()),
         ]
         .into_iter()
         .enumerate()
@@ -2786,6 +2784,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let previewing = self.spotlight.is_some() && self.deck.is_none();
         // Keep the cinematic canvas dark while a clip buffers. If it fails or
         // the user explicitly stops it, restore the licensed library artwork.
+        let mut glare = 0;
         let show_art = !previewing || self.preview.failed || self.preview.stopped();
         if !show_art {
             if self.preview.selected() {
@@ -2797,11 +2796,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             } else {
                 "Primary"
             };
-            self.image(
-                d,
-                full,
-                hub::image_path(v, kind, "maxWidth=1920&quality=90"),
-            );
+            let art = hub::image_path(v, kind, "maxWidth=1920&quality=90");
+            if let Some(Some(image)) = self.art.get(&art) {
+                glare = image.glare();
+            }
+            self.image(d, full, art);
         }
         if show_art {
             let id = txt(v, "Id");
@@ -2826,6 +2825,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 style::palette().2
             };
             cinema_fade(d, full, (b / 3).max(170), style::mix(0x172436, hue, 25));
+            // Keep the navigation readable over pale artwork.
+            if glare > 150 {
+                d.wash([x, y, a, 150], 0x58090c12, 0x00090c12, true);
+            }
         }
         let pad = margin(a);
         let left = x + pad;
@@ -2856,8 +2859,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let logo = hub::image_path(v, "Logo", "maxWidth=1280&format=Png");
         let available = v["ImageTags"]["Logo"].is_string();
         if !available || !matches!(self.art.get(&logo), Some(Some(_))) {
+            // Letters such as g reach below a box as low as the smallest one.
             d.label(
-                [left, logo_top, logo_w, logo_h - offset],
+                [left, logo_top - 4, logo_w, logo_h - offset + 8],
                 txt(v, "Name"),
                 (logo_h * 62 / 100).clamp(34, 100),
                 FG,
@@ -3049,15 +3053,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         if count > 1 {
             for (i, icon) in [(0, 0xe76b), (1, 0xe76c)] {
-                let r = [x + a - pad - 96 + i * 48, y + b / 2 - 39, 48, 78];
-                d.glyph(
-                    r,
+                self.icon_button(
+                    d,
+                    [x + a - pad - 92 + i * 48, y + b / 2 - 22, 44, 44],
                     icon,
-                    20,
-                    if inside(r, self.mouse) { accent() } else { FG },
+                    Act::Spotlight((index + 2 * i - 1).rem_euclid(count)),
                 );
-                self.hits
-                    .push((r, Act::Spotlight((index + 2 * i - 1).rem_euclid(count))));
             }
             let gap = (a / 135).clamp(7, 18);
             let tile = ((a * 42 / 100 - gap * (count - 1)) / count).clamp(44, 98);
@@ -3074,10 +3075,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 let hot = inside(r, self.mouse);
                 let (name, key) = self.reels[i as usize].clone();
                 if hot || self.key_focus.is_some_and(|f| f[0] == r[0] && f[1] == r[1]) {
-                    hint = Some(name.clone());
+                    hint = Some((name.clone(), xx + w / 2));
                 }
                 if active {
-                    selected = Some(name.clone());
+                    selected = Some((name.clone(), xx + w / 2));
                 }
                 if active || hot {
                     d.soft_panel(
@@ -3092,7 +3093,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 }
                 self.image(d, r, key);
                 if active && self.preview.elapsed() > 0. {
-                    d.panel([xx + 7, row + th - 8, w - 14, 4], 0x263445, 4);
+                    d.panel([xx + 7, row + th - 8, w - 14, 4], TRACK, 4);
                     d.panel(
                         [
                             xx + 7,
@@ -3107,16 +3108,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 self.hits.push((r, Act::Spotlight(i)));
                 xx += w + gap;
             }
-            if let Some(name) = hint.or(selected) {
-                let span = ((tile + gap) * count - gap).max(220);
-                d.label(
-                    [x + a - pad - span, row + th + 6, span, 23],
-                    &name,
-                    15,
-                    FG,
-                    true,
-                    true,
-                );
+            if let Some((name, middle)) = hint.or(selected) {
+                // Centred under its picture, kept inside the strip's right edge.
+                let span = (d.label_width(&name, 15, true) + 8).min(a / 2);
+                let at = (middle - span / 2).min(x + a - pad - span);
+                d.label([at, row + th + 6, span, 23], &name, 15, FG, true, true);
             }
         }
     }
@@ -3156,7 +3152,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             {
                 let mut old = window::Surface::new(d.0);
                 if old.reserve(d.0, span, h) {
-                    BitBlt(old.dc, 0, 0, span, h, cache.surface.dc, 0, 0, SRCCOPY);
+                    scale::blit(old.dc, 0, 0, span, h, cache.surface.dc, 0, 0, SRCCOPY);
                     cache.previous = Some((old, std::time::Instant::now()));
                 }
             }
@@ -3177,7 +3173,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 cache.key = key;
             }
             let crop = (-yy).max(0);
-            BitBlt(
+            scale::blit(
                 d.0,
                 l,
                 yy + crop,
@@ -3222,6 +3218,30 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             self.hero_cache = Some(cache);
         }
     }
+    /// Whether the next frame can be drawn by Direct2D alone: a library grid or
+    /// a title page without the search field or a surface that blurs the page.
+    pub unsafe fn native_page(&self) -> bool {
+        let search = self.edits[3];
+        self.api.is_some()
+            && self.hub.ctx.popup.is_none()
+            && !self.quick
+            && !self.welcome
+            && (self.detail.is_some()
+                || matches!(
+                    self.stack.last(),
+                    Some((Page::Browse(..) | Page::Series(..), _))
+                ) && GetFocus() != search
+                    && GetWindowTextLengthW(search) == 0)
+    }
+    /// Pull back a page that became shorter than its scroll position.
+    pub fn past_end(&mut self) -> bool {
+        let past = !self.busy && self.scroll > self.limit;
+        if past {
+            self.scroll = self.limit;
+            self.target = self.limit;
+        }
+        past
+    }
     pub fn scrolling(&self) -> bool {
         if self.activity.open || self.web_home.is_some() {
             return false;
@@ -3248,7 +3268,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 st.motion.reset(st.scroll);
             }
             st.target = st.target.saturating_add(pixels).clamp(0, st.limit);
-            self.key_focus = None;
             if !smooth {
                 st.scroll = st.target;
                 st.motion.reset(st.scroll);
@@ -3274,7 +3293,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         self.target = self.target.saturating_add(pixels).clamp(0, self.limit);
         self.hover_started = None;
         self.art_fades.clear();
-        self.key_focus = None;
         if !smooth {
             self.scroll = self.target;
             self.scroll_motion.reset(self.scroll);
@@ -3290,7 +3308,8 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         false
     }
     pub fn animate(&mut self) -> bool {
-        let mut dirty = self.hub.fx.tick(self.busy) || self.popup_moving();
+        let mut dirty = self.hub.fx.tick(self.busy) | self.popup_moving() | self.tip_due();
+        dirty |= std::mem::take(&mut self.focus.dirty);
         if self
             .art_retry_visible
             .is_some_and(|t| t <= std::time::Instant::now())
@@ -3298,7 +3317,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             self.art_retry_visible = None;
             dirty = true;
         }
-        if self.jobs > 0
+        if !self.art_jobs.is_empty()
             && !style::reduced()
             && !self.scrolling()
             && self.deck.is_none()
@@ -3408,6 +3427,131 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         d.glyph(r, code, 17, if hot { accent() } else { FG });
         self.hits.push((r, act));
     }
+    unsafe fn show_title_backdrop(
+        &mut self,
+        d: &Brush,
+        r: Box4,
+        below: i32,
+        art: String,
+        hue: u32,
+        text_end: i32,
+    ) {
+        let image = self.art.get(&art).and_then(Option::as_ref);
+        if let Some(image) = image {
+            // A cached frame still uses this artwork, so trim_art must keep it.
+            image.touch();
+        }
+        let loaded = image.is_some();
+        // Fades change every frame, and resizing draws a low-quality stretch.
+        // The graphics device composes the layers each frame.
+        if self.art_fades.contains_key(&art) || RESIZING.get() || d.0.is_null() {
+            self.draw_title_backdrop(d, r, below, art, hue, text_end);
+            return;
+        }
+        let [x, y, a, b] = r;
+        let top = if style::opaque() { y } else { 0 };
+        let height = y + b + below;
+        let key = (
+            art.clone(),
+            loaded,
+            hue,
+            style::palette().1,
+            [x, y, a, b, below, top, text_end],
+        );
+        let cache = match self.title_backdrop.take() {
+            Some(cache) if cache.key == key => {
+                // Drawing requests missing artwork; a cached frame must too.
+                self.request_art(art, [x - 16, top, a + 32, y + b - top], false);
+                cache
+            }
+            old => {
+                let mut surface = old.map_or_else(|| window::Surface::new(d.0), |c| c.surface);
+                if !surface.reserve(d.0, x + a, height) {
+                    self.draw_title_backdrop(d, r, below, art, hue, text_end);
+                    return;
+                }
+                self.draw_title_backdrop(&Brush(surface.dc), r, below, art, hue, text_end);
+                TitleBackdrop { surface, key }
+            }
+        };
+        scale::blit(
+            d.0,
+            x,
+            top,
+            a,
+            height - top,
+            cache.surface.dc,
+            x,
+            top,
+            SRCCOPY,
+        );
+        self.title_backdrop = Some(cache);
+    }
+    unsafe fn draw_title_backdrop(
+        &mut self,
+        d: &Brush,
+        [x, y, a, b]: Box4,
+        below: i32,
+        key: String,
+        hue: u32,
+        text_end: i32,
+    ) {
+        let base_colour = style::palette().1;
+        // Extend only the art behind navigation, keeping text below the controls.
+        let top_edge = if style::opaque() { y } else { 0 };
+        let art_h = b + y - top_edge;
+        let color = quiet(style::mix(base_colour, hue, 34), base_colour);
+        let shore = quiet(style::mix(base_colour, hue, 32), base_colour);
+        d.panel([x, top_edge, a, art_h], base_colour, 0);
+        let rect = [x - 16, top_edge, a + 32, art_h];
+        let glare = match self.art.get(&key) {
+            Some(Some(art)) => art.glare(),
+            _ => {
+                self.sky.show(d.0, rect);
+                self.sky.glare()
+            }
+        };
+        self.image(d, rect, key);
+        let saved = d.clip([x, top_edge, a, art_h]);
+        d.wash(
+            [x, top_edge, a * 86 / 100, art_h],
+            0xff000000 | color,
+            color,
+            false,
+        );
+        d.wash(
+            [x, top_edge, a * 70 / 100, art_h],
+            0xf8000000 | color,
+            color,
+            false,
+        );
+        // Bright artwork shows through at the end of the text column: hold it
+        // down there, then let it clear. Dark artwork needs nothing extra.
+        let extra = veil(glare, 92, 24, color) << 24 | color;
+        if extra >> 24 > 0 {
+            let edge = text_end - x;
+            d.wash([x, top_edge, edge, art_h], extra, extra, false);
+            d.wash([x + edge, top_edge, a / 5, art_h], extra, color, false);
+        }
+        d.wash(
+            [x, y + b / 2, a, b - b / 2],
+            shore,
+            0xff000000 | shore,
+            true,
+        );
+        if top_edge < y {
+            let tint = style::mix(base_colour, hue, 7);
+            d.wash([x, 0, a, 192], 0xeb000000 | tint, tint, true);
+            d.wash([x, 0, a, 104], 0x73000000 | tint, tint, true);
+        }
+        d.unclip(saved);
+        d.wash(
+            [x, y + b, a, below],
+            0xff000000 | shore,
+            0xff000000 | base_colour,
+            true,
+        );
+    }
     unsafe fn hero(&mut self, d: &Brush, [x, y, a, b]: Box4, v: &Value, below: i32) {
         let series = txt(v, "Type") == "Series";
         let ep = txt(v, "Type") == "Episode";
@@ -3423,20 +3567,15 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let width = (a * if ep { 58 } else { 49 } / 100)
             .clamp(380, 1020)
             .min(a - left - inset);
-        let img = a;
-        let edge = x + a - img;
         let base_colour = style::palette().1;
-        // Extend only the art behind navigation, keeping text below the controls.
-        let top_edge = if style::opaque() { y } else { 0 };
-        let art_h = b + y - top_edge;
-        d.panel([x, top_edge, a, art_h], base_colour, 0);
-        let rect = [edge - 16, top_edge, img + 32, art_h];
-
         let key = if v["BackdropImageTags"][0].is_string() {
             hub::image_path(
                 v,
                 "Backdrop/0",
-                &format!("maxWidth={}&quality=90", if a > 1920 { 3840 } else { 1920 }),
+                &format!(
+                    "maxWidth={}&quality=90",
+                    if scale::px(a) > 1920 { 3840 } else { 1920 }
+                ),
             )
         } else if ep && v["SeriesId"].is_string() && v["ImageTags"]["Primary"].is_null() {
             hub::tagged_image(
@@ -3448,9 +3587,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         } else {
             hub::image_path(v, "Primary", "maxWidth=1280&quality=90")
         };
-        if !matches!(self.art.get(&key), Some(Some(_))) {
-            self.sky.show(d.0, rect);
-        }
         let mut hue = base_colour;
         if self.hub.enabled("ambient") && !style::opaque() {
             let poster = hub::image_path(v, "Primary", "maxWidth=400&quality=88");
@@ -3474,43 +3610,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         if hue != base_colour && self.hub.enabled("dynamic_accent") {
             ART_ACCENT.set(Some(style::mix(hue, FG, 52)));
         }
-        let color = style::mix(base_colour, hue, 34);
-        let shore = style::mix(base_colour, hue, 32);
-        self.image(d, rect, key);
-        let saved = SaveDC(d.0);
-        let clip = CreateRectRgn(x, top_edge, x + a, y + b);
-        SelectClipRgn(d.0, clip);
-        d.wash(
-            [edge, top_edge, img * 86 / 100, art_h],
-            0xff000000 | color,
-            color,
-            false,
-        );
-        d.wash(
-            [edge, top_edge, img * 70 / 100, art_h],
-            0xf8000000 | color,
-            color,
-            false,
-        );
-        d.wash(
-            [x, y + b / 2, a, b - b / 2],
-            shore,
-            0xff000000 | shore,
-            true,
-        );
-        if top_edge < y {
-            let tint = style::mix(base_colour, hue, 7);
-            d.wash([x, 0, a, 192], 0xeb000000 | tint, tint, true);
-            d.wash([x, 0, a, 104], 0x73000000 | tint, tint, true);
-        }
-        RestoreDC(d.0, saved);
-        DeleteObject(clip);
-        d.wash(
-            [x, y + b, a, below],
-            0xff000000 | shore,
-            0xff000000 | base_colour,
-            true,
-        );
+        self.show_title_backdrop(d, [x, y, a, b], below, key, hue, left + width);
         if ph > 0 {
             let px = x + inset;
             let lift = self
@@ -3842,6 +3942,31 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
     }
 }
+/// Darken a page colour mixed from artwork until secondary text on it reaches
+/// 4.5:1. Colours that are dark enough stay exactly as they are.
+fn quiet(mut c: u32, base: u32) -> u32 {
+    while luminance(c) > 0.05 {
+        c = style::mix(c, base, 10);
+    }
+    c
+}
+#[test]
+fn title_page_text_stays_readable_on_any_artwork() {
+    let contrast = |a: u32, b: u32| (luminance(a) + 0.05) / (luminance(b) + 0.05);
+    for (_, base, ..) in style::LOOKS {
+        for hue in [0xffffff, 0xeef1f8, 0xfad7a1, 0xffff00, 0x00ff00, 0x203040] {
+            let page = quiet(style::mix(base, hue, 34), base);
+            assert!(contrast(DIM, page) >= 4.5, "{hue:06x} on {base:06x}");
+        }
+        assert_eq!(
+            quiet(style::mix(base, 0x203040, 34), base),
+            style::mix(base, 0x203040, 34)
+        );
+        for track in [TRACK, style::mix(style::LOOKS[1].2, FG, 40)] {
+            assert!(contrast(track, base) >= 3., "{track:06x} on {base:06x}");
+        }
+    }
+}
 fn metadata(v: &Value, long: bool) -> String {
     let mut bits = Vec::new();
     if num(v, "ProductionYear") > 0 {
@@ -4124,26 +4249,26 @@ impl Ui {
             true,
             false,
         );
-        self.icon_button(d, [x + pw - 54, y + 10, 38, 38], 0xe711, Act::Back);
         style::optical(d, [x + 16, y + 58, pw - 32, 44], 20, false);
+        let typed = read(self.edits[3]);
+        let found = commands(&typed);
+        let runs = palette_runs(&typed);
         self.button(
             d,
             [x + 16, y + 111, pw - 32, 38],
-            "Search library",
+            &if typed.trim().is_empty() {
+                "Search library".to_owned()
+            } else {
+                format!("Search library for “{}”", typed.trim())
+            },
             Act::Search,
-            true,
+            !runs,
         );
-        for (i, (label, act)) in [
-            ("Home", Act::Go(Page::Home)),
-            ("Movies", browse("Movies", "Movie")),
-            ("Series", browse("Series", "Series")),
-            ("Settings", Act::Settings),
-            ("Server activity", Act::ServerActivity),
-            ("Refresh library", Act::Reload),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        if found.is_empty() {
+            let r = [x + 16, y + 162, pw - 32, 44];
+            d.label(r, "No command has this name.", 16, DIM, false, true);
+        }
+        for (i, (label, act)) in found.into_iter().take(6).enumerate() {
             let cw = (pw - 48) / 2;
             self.button(
                 d,
@@ -4155,10 +4280,65 @@ impl Ui {
                 ],
                 label,
                 act,
-                false,
+                runs && i == 0,
             );
         }
+        self.icon_button(d, [x + pw - 54, y + 10, 38, 38], 0xe711, Act::Back);
     }
+    /// What Enter does in the palette's text field.
+    pub unsafe fn palette_enter(&self) -> Act {
+        let typed = read(self.edits[3]);
+        match commands(&typed).into_iter().next() {
+            Some((_, act)) if palette_runs(&typed) => act,
+            _ => Act::Search,
+        }
+    }
+}
+/// Commands with a word that starts with the typed text, best match first.
+fn commands(typed: &str) -> Vec<(&'static str, Act)> {
+    let typed = typed.trim().to_lowercase();
+    let mut all = vec![
+        ("Home", Act::Go(Page::Home)),
+        ("Movies", browse("Movies", "Movie")),
+        ("Series", browse("Series", "Series")),
+        ("Settings", Act::Settings),
+        ("Server activity", Act::ServerActivity),
+        ("Refresh library", Act::Reload),
+        ("Favourites", favourites()),
+        ("Watchlist", Act::Option(2, String::new())),
+        ("Surprise me", Act::Pick("surprise")),
+        ("Cinema Mode", Act::Pick("cinema")),
+        ("Profiles", Act::Pick("profiles")),
+        ("Jellyfin Web", Act::WebHome),
+    ];
+    let starts = |s: &str| s.to_lowercase().starts_with(&typed);
+    all.retain(|(name, _)| starts(name) || name.split(' ').any(starts));
+    all.sort_by_key(|(name, _)| !starts(name));
+    all
+}
+/// Enter runs a command once three letters of its name are typed. Anything
+/// else is a search of the library.
+fn palette_runs(typed: &str) -> bool {
+    let typed = typed.trim().to_lowercase();
+    typed.chars().count() >= 3
+        && commands(&typed)
+            .first()
+            .is_some_and(|(name, _)| name.to_lowercase().starts_with(&typed))
+}
+#[test]
+fn palette_finds_commands_by_name() {
+    assert_eq!(commands("").len(), 12);
+    assert_eq!(commands("set")[0].0, "Settings");
+    assert_eq!(commands("activ")[0].0, "Server activity");
+    assert!(palette_runs("Home") && palette_runs("refresh lib"));
+    assert!(!palette_runs("se") && !palette_runs("home alone") && !palette_runs(""));
+}
+fn favourites() -> Act {
+    Act::Go(Page::Browse(
+        "Favourites".into(),
+        "Filters=IsFavorite&IncludeItemTypes=Movie,Series,Episode&SortBy=SortName".into(),
+        0,
+    ))
 }
 fn resume_text_layout(w: i32, h: i32, episode: bool, sofa: bool) -> (i32, i32) {
     let three = episode && h >= 150;

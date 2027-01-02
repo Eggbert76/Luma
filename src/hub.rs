@@ -410,6 +410,7 @@ impl Hub {
                 | "auto_intro"
                 | "auto_credits"
                 | "auto_cinema"
+                | "preview_updates"
         ))
     }
     pub fn saved(&self, api: &Api) -> Vec<Value> {
@@ -548,7 +549,6 @@ impl Ui {
             .as_array()
             .is_some_and(|list| list.iter().any(|a| a["Id"] == v["Id"]));
         let mut left = x;
-        let tab_width = if width < 900 { 108 } else { 128 };
         for (i, label) in [
             "Episodes",
             "Cast",
@@ -560,12 +560,16 @@ impl Ui {
             if (i == 0 && !series) || (person && i != 2) {
                 continue;
             }
-            let tab = [left, y, tab_width, 36];
+            let size = if width > 2000 { 21 } else { 17 };
+            // The words start on the page's left edge, so the click area
+            // reaches past it.
+            let text = d.label_width(label, size, true) + 2;
+            let tab = [left - 12, y, text + 24, 36];
             let selected = self.hub.tab == i;
             d.label(
-                tab,
+                [left, y, text, 36],
                 label,
-                if width > 2000 { 21 } else { 17 },
+                size,
                 if selected || inside(tab, self.mouse) {
                     FG
                 } else {
@@ -576,13 +580,13 @@ impl Ui {
             );
             if selected {
                 d.soft_panel(
-                    [left + (tab_width - 34) / 2, y + 34, 34, 3],
+                    [left + (text - 34) / 2, y + 34, 34, 3],
                     0xff000000 | accent(),
                     3,
                 );
             }
             self.hits.push((tab, Act::Tab(i)));
-            left += tab_width + 8;
+            left += text + 32;
         }
         let fav = v["UserData"]["IsFavorite"] == true;
         if !person && (width + 2 * x < 1000 || txt(v, "Type") == "Episode") {
@@ -678,12 +682,12 @@ impl Ui {
                 _ => self.hub.data["similar_error"].as_str(),
             };
             if let Some(message) = error {
-                d.label([x, y + 49, width, 32], message, 16, DIM, false, false);
+                d.label([x, y + 49, width, 32], message, 16, ALERT, false, false);
                 if height >= 125 {
                     self.button(
                         d,
                         [x, y + 88, 112, 36],
-                        "Retry",
+                        "Try again",
                         Act::Info(v.clone()),
                         false,
                     );
@@ -704,7 +708,7 @@ impl Ui {
             );
             return;
         }
-        let step = (width - 76) / cols as i32;
+        let step = (width + 14) / cols as i32;
         let h = (height
             - if eps && height >= 265 {
                 158
@@ -730,23 +734,24 @@ impl Ui {
             } else {
                 (step - 14).min(h * 4 / 5).max(48)
             };
-            let xx = x + 38 + i as i32 * step + (step - 14 - card) / 2;
+            let xx = x + i as i32 * step;
             let portrait = self.hub.tab == 1;
+            // A name is centred under its portrait and may be wider than it.
+            let tx = xx - if portrait { (step - 14 - card) / 2 } else { 0 };
+            let slot = [tx, y + 49, step - 14, h + 32];
             let r = [xx, y + 49, card, if portrait { card } else { h }];
-            let hot = inside(
-                [xx - (step - 14 - card) / 2, y + 49, step - 14, h + 33],
-                self.mouse,
-            );
+            let hot = inside(slot, self.mouse) || self.focused(slot);
             if portrait {
-                let saved = SaveDC(d.0);
-                let region = CreateEllipticRgn(xx, r[1], xx + card, r[1] + card);
-                SelectClipRgn(d.0, region);
+                let saved = d.round_clip(r, card);
                 self.poster(d, r, it, false, false);
-                RestoreDC(d.0, saved);
-                DeleteObject(region);
+                d.unclip(saved);
             } else {
                 if hot {
-                    d.panel([xx - 2, y + 47, card + 4, h + 4], accent(), 20)
+                    d.panel(
+                        [xx - 2, y + 47, card + 4, h + 4],
+                        accent(),
+                        style::CARD_CORNER + 4,
+                    )
                 }
                 self.poster(d, r, it, eps, false);
                 if !eps {
@@ -767,11 +772,10 @@ impl Ui {
                     } else {
                         ((card - 18) as f64 * (done as f64 / dur as f64).min(1.)) as i32
                     };
-                    d.panel([xx + 9, r[1] + h - 10, card - 18, 4], PANEL, 4);
+                    d.panel([xx + 9, r[1] + h - 10, card - 18, 4], TRACK, 4);
                     d.panel([xx + 9, r[1] + h - 10, n, 4], accent(), 4);
                 }
             }
-            let tx = xx - (step - 14 - card) / 2;
             d.label(
                 [tx, r[1] + r[3], step - 14, 30],
                 &if eps {
@@ -832,15 +836,12 @@ impl Ui {
                     true,
                 );
             }
-            self.hits.push((
-                [xx - (step - 14 - card) / 2, y + 49, step - 14, h + 32],
-                Act::Info(it.take()),
-            ));
+            self.hits.push((slot, Act::Info(it.take())));
         }
         if begin > 0 {
             self.icon_button(
                 d,
-                [x, y + 49 + h / 2 - 15, 32, 32],
+                [x - 12, y + 49 + h / 2 - 18, 36, 36],
                 0xe76b,
                 Act::More(begin.saturating_sub(cols)),
             )
@@ -848,7 +849,7 @@ impl Ui {
         if begin + cols < total {
             self.icon_button(
                 d,
-                [x + width - 34, y + 49 + h / 2 - 15, 32, 32],
+                [x + width - 24, y + 49 + h / 2 - 18, 36, 36],
                 0xe76c,
                 Act::More(begin + cols),
             )
@@ -946,7 +947,7 @@ impl Ui {
                     let base = txt(&self.hub.config, "seerr").trim_end_matches('/');
                     if parse(base).is_ok() {
                         let mut rc = RECT::default();
-                        GetClientRect(h, &mut rc);
+                        scale::client(h, &mut rc);
                         self.preview.clear();
                         self.spotlight = None;
                         self.hub.seerr = true;
@@ -957,7 +958,7 @@ impl Ui {
                             true,
                         );
                         if self.web_home.is_none() {
-                            self.status = "WebView2 unavailable".into()
+                            self.status = WEB_MISSING.into()
                         }
                     } else {
                         self.status =
@@ -975,7 +976,12 @@ impl Ui {
                             && !value.is_empty()
                             && !PathBuf::from(&value).is_absolute())
                     {
-                        self.status = "Please check this value".into();
+                        self.status = if k == "updates" {
+                            "Enter a full folder path, such as C:\\Fynvi\\Releases."
+                        } else {
+                            "Enter a full web address, such as https://seerr.example.org."
+                        }
+                        .into();
                         return;
                     }
                     if matches!(k.as_str(), "seerr_key" | "trakt_id" | "trakt_secret") {

@@ -29,6 +29,8 @@ pub struct Settings {
     pub clock: Option<std::time::Instant>,
     pub limit: i32,
     pub scroll_track: Option<Box4>,
+    /// Where the options of a category scroll.
+    pub view: Option<Box4>,
     pub dragging: bool,
     pub serial: u64,
     pub dashboard_pending: bool,
@@ -37,6 +39,7 @@ pub struct Settings {
     pub checking: bool,
     pub update_status: String,
     pub update_available: bool,
+    pub update_failed: bool,
     pub downloaded: Option<update::Download>,
     pub downloading: bool,
     pub percent: usize,
@@ -66,6 +69,14 @@ impl Settings {
         self.motion.reset(self.scroll);
     }
 }
+pub const ACCENTS: [(&str, u32); 6] = [
+    ("Mint", 0x68ead1),
+    ("Lilac", 0xb69bff),
+    ("Ice", 0x7dcaff),
+    ("Amber", 0xffb981),
+    ("Rose", 0xff92b8),
+    ("Silver", 0xe1e4ed),
+];
 fn surface() -> u32 {
     style::palette().2
 }
@@ -132,7 +143,7 @@ impl Ui {
     }
     unsafe fn settings_section(&self, d: &Brush, x: i32, y: i32, w: i32, title: &str) {
         d.label(
-            [x + 12, y, w - 12, 32],
+            [x, y, w, 32],
             title,
             if w >= 1200 { 21 } else { 18 },
             FG,
@@ -156,8 +167,9 @@ impl Ui {
         // Rows form a quiet continuous list rather than independent slabs.
         // The material is reserved for the navigation selection and controls.
         if hover {
+            // The row's text sits on the page's left edge; its highlight does not.
             d.soft_panel(
-                r,
+                [x - 12, y, w + 12, h],
                 0xff000000
                     | style::mix(
                         glass::matte_colour(false, false),
@@ -167,7 +179,7 @@ impl Ui {
                 12,
             );
         }
-        d.panel([x + 16, y + h - 1, w - 32, 1], border(), 0);
+        d.panel([x, y + h - 1, w - 16, 1], border(), 0);
         let big = h >= 80;
         let reserved = if on.is_some() {
             if big {
@@ -192,7 +204,7 @@ impl Ui {
         let desc_h = (desc_size + 6) * desc_lines;
         let text_top = y + (h - title_h - desc_h) / 2;
         d.label(
-            [x + 18, text_top, w - reserved - 24, title_h],
+            [x, text_top, w - reserved - 24, title_h],
             title,
             if big { 24 } else { 17 },
             FG,
@@ -200,21 +212,21 @@ impl Ui {
             false,
         );
         d.paragraph(
-            [x + 18, text_top + title_h, w - reserved - 24, desc_h],
+            [x, text_top + title_h, w - reserved - 24, desc_h],
             desc,
             desc_size,
             DIM,
         );
         if let Some(on) = on {
             let (sw, sh) = if big { (58, 32) } else { (46, 26) };
-            let switch = [x + w - sw - 22, y + (h - sh) / 2, sw, sh];
+            let switch = [x + w - sw - 18, y + (h - sh) / 2, sw, sh];
             d.soft_panel(
                 switch,
                 0xff000000
                     | if on {
                         accent()
                     } else {
-                        style::mix(surface(), FG, 24)
+                        style::mix(surface(), FG, 40)
                     },
                 sh,
             );
@@ -248,7 +260,7 @@ impl Ui {
                 true,
             );
         }
-        self.hits.push((r, action));
+        self.hits.push(([x - 12, y, w + 12, h], action));
     }
     pub unsafe fn settings_view(&mut self, d: &Brush, width: i32, height: i32) {
         self.settings_state.scroll_track = None;
@@ -376,7 +388,7 @@ impl Ui {
                 "Manage your Jellyfin connection and server access.",
             ),
             Category::Updates => (
-                "Updates & support",
+                "Updates & help",
                 "Keep Fynvi current and troubleshoot your installation.",
             ),
         };
@@ -389,7 +401,8 @@ impl Ui {
         };
         self.settings_heading(d, x, top, w, title, description);
         let clip_top = top + 78;
-        let saved = d.clip([x, clip_top, w, bottom - clip_top]);
+        let saved = d.clip([x - 12, clip_top, w + 12, bottom - clip_top]);
+        self.settings_state.view = Some([x - 12, clip_top, w + 12, bottom - clip_top]);
         let start = self.hits.len();
         let mut y = clip_top - self.settings_state.scroll;
         let row = if spacious {
@@ -447,16 +460,8 @@ impl Ui {
                 }
                 self.settings_section(d, ax, y, palette_width, "Accent colour");
                 y += 36;
-                let colours = [
-                    ("Mint", 0x68ead1),
-                    ("Lilac", 0xb69bff),
-                    ("Ice", 0x7dcaff),
-                    ("Amber", 0xffb981),
-                    ("Rose", 0xff92b8),
-                    ("Silver", 0xe1e4ed),
-                ];
                 let step = palette_width / 6;
-                for (i, (name, c)) in colours.into_iter().enumerate() {
+                for (i, (name, c)) in ACCENTS.into_iter().enumerate() {
                     let r = [ax + i as i32 * step, y, step - 8, tile_h];
                     let selected = accent() == c;
                     let dot = if spacious { 35 } else { 24 };
@@ -561,7 +566,7 @@ impl Ui {
                     "Reduced transparency",
                     "Use solid surfaces instead of glass.",
                     Act::Transparency,
-                    self.hub.config["opaque"] == true
+                    style::opaque()
                 );
                 flush!();
                 let library_end = y;
@@ -674,8 +679,8 @@ impl Ui {
                     self.hub.enabled("auto_cinema")
                 );
                 toggle!(
-                    "Remember series languages",
-                    "Reuse audio and subtitle choices for each series.",
+                    "Remember track languages",
+                    "Reuse audio and subtitle choices for each series or film.",
                     Act::ConfigToggle("series_tracks"),
                     self.hub.enabled("series_tracks")
                 );
@@ -843,7 +848,7 @@ impl Ui {
                         [x, y, w, 32],
                         &self.settings_state.dashboard_status,
                         14,
-                        0xffb491,
+                        ALERT,
                         false,
                         false,
                     );
@@ -864,7 +869,12 @@ impl Ui {
                         "Checking GitHub for updates…".to_string()
                     }
                 } else if self.settings_state.update_status.is_empty() {
-                    "Check the official stable GitHub release.".into()
+                    if self.hub.enabled("preview_updates") {
+                        "Check GitHub for stable and preview releases."
+                    } else {
+                        "Check the official stable GitHub release."
+                    }
+                    .into()
                 } else {
                     self.settings_state.update_status.clone()
                 };
@@ -875,6 +885,10 @@ impl Ui {
                     None,
                     if self.settings_state.checking {
                         "Checking…"
+                    } else if self.settings_state.update_failed
+                        && !self.settings_state.update_available
+                    {
+                        "Try again"
                     } else {
                         "Check now"
                     }
@@ -895,7 +909,7 @@ impl Ui {
                     y += 14;
                 }
                 if self.settings_state.update_available {
-                    item!("Windows installer","Checked against GitHub’s SHA-256. Windows may warn about the unsigned publisher.",Act::DownloadUpdate,None,if self.settings_state.downloaded.is_some(){"Install"}else if self.settings_state.downloading{"Downloading…"}else{"Download"});
+                    item!("Windows installer","Checked against GitHub’s SHA-256. Windows may warn about the unsigned publisher.",Act::DownloadUpdate,None,if self.settings_state.downloaded.is_some(){"Install"}else if self.settings_state.downloading{"Downloading…"}else if self.settings_state.update_failed{"Try again"}else{"Download"});
                     item!(
                         "New version available",
                         "Open the official release page in your browser.",
@@ -904,6 +918,12 @@ impl Ui {
                         "View release"
                     );
                 }
+                toggle!(
+                    "Preview releases",
+                    "Also offer betas, which may be less reliable. Turning this off keeps the installed version.",
+                    Act::ConfigToggle("preview_updates"),
+                    self.hub.enabled("preview_updates")
+                );
                 let folder = txt(&self.hub.config, "updates").to_string();
                 item!(
                     "Trusted update folder",
@@ -1008,9 +1028,17 @@ impl Ui {
         self.settings_heading(d, x, y, w, title, description);
         style::matte(d, [x, y + 96, w, 190], style::CARD_CORNER, false);
         d.label([x + 18, y + 106, w - 36, 27], hint, 14, DIM, false, false);
-        d.panel([x + 18, y + 140, w - 36, 48], border(), 12);
+        d.panel([x + 18, y + 140, w - 36, 48], TRACK, 12);
         d.panel([x + 19, y + 141, w - 38, 46], PANEL, 10);
-        MoveWindow(self.edits[0], x + 30, y + 152, w - 60, 24, 1);
+        scale::place(
+            self.edits[0],
+            null_mut(),
+            x + 30,
+            y + 152,
+            w - 60,
+            24,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         if IsWindowVisible(self.edits[0]) == 0 {
             ShowWindow(self.edits[0], SW_SHOW);
         }
@@ -1032,7 +1060,7 @@ impl Ui {
             [x + 18, y + 253, w - 36, 26],
             &self.status,
             14,
-            0xffb491,
+            ALERT,
             false,
             false,
         );
@@ -1090,20 +1118,52 @@ impl Ui {
                 style::apply(&self.hub.config);
                 self.hub.save();
             }
-            Act::HomeOrder => {
-                self.hub.config["home_order"] =
-                    json!((num(&self.hub.config, "home_order") + 1).rem_euclid(3));
-                self.hub.save();
+            Act::HomeOrder | Act::SubtitleLanguage => {
+                let order = matches!(act, Act::HomeOrder);
+                let (key, names) = if order {
+                    ("home_order", style::HOME_ORDERS.to_vec())
+                } else {
+                    let names = style::SUB_LANGS.iter().map(|l| l.0).collect();
+                    ("subtitle_language", names)
+                };
+                let now = num(&self.hub.config, key).rem_euclid(names.len() as i64);
+                // Open beside the setting, however it was chosen.
+                self.focus.anchor = self
+                    .hits
+                    .iter()
+                    .find(|(_, a)| match a {
+                        Act::HomeOrder => order,
+                        Act::SubtitleLanguage => !order,
+                        _ => false,
+                    })
+                    .map(|(r, _)| *r);
+                self.choices(
+                    (0..)
+                        .zip(names)
+                        .map(|(i, name)| (name.to_owned(), Act::Choose(key, i)))
+                        .collect(),
+                );
+                self.focus.anchor = None;
+                self.select_choice(now as usize);
             }
-            Act::SubtitleLanguage => {
-                self.hub.config["subtitle_memory"] = Value::Null;
-                self.hub.config["subtitle_language"] =
-                    json!((num(&self.hub.config, "subtitle_language") + 1)
-                        .rem_euclid(style::SUB_LANGS.len() as i64));
+            Act::Choose(key, i) => {
+                if key == "subtitle_language" {
+                    self.hub.config["subtitle_memory"] = Value::Null;
+                }
+                self.hub.config[key] = json!(i);
                 self.hub.save();
             }
             Act::ConfigToggle(key) => {
                 self.hub.config[key] = json!(!self.hub.enabled(key));
+                if key == "preview_updates" {
+                    // Results from the other channel no longer apply.
+                    let s = &mut self.settings_state;
+                    s.invalidate();
+                    s.update_available = false;
+                    s.update_failed = false;
+                    s.downloaded = None;
+                    s.update_status.clear();
+                }
                 if let Some(d) = self.deck.as_mut() {
                     if key == "windows_media" && !self.hub.enabled(key) {
                         d.controls.transport = None;
@@ -1146,51 +1206,46 @@ impl Ui {
                 SendMessageW(self.edits[0], 0xb1, 0, -1);
             }
             Act::CheckUpdate => {
-                if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
-                    self.settings_state.update_status =
-                        "Alpha builds are updated manually. Your stable installation is separate."
-                            .into();
+                if update::manual() {
+                    self.settings_state.update_status = update::MANUAL.into();
                     self.settings_state.checking = false;
                     return true;
                 }
                 if !self.settings_state.checking {
                     self.settings_state.checking = true;
                     self.settings_state.update_available = false;
+                    self.settings_state.update_failed = false;
                     self.settings_state.downloaded = None;
                     self.settings_state.downloading = false;
                     let serial = self.settings_state.serial;
                     let tx = self.tx.clone();
+                    let preview = self.hub.enabled("preview_updates");
                     thread::spawn(move || {
-                        let _ = tx.send(Msg::PublicUpdate(serial, update::public_status()));
+                        let _ = tx.send(Msg::PublicUpdate(serial, update::public_status(preview)));
                     });
                 }
             }
             Act::DownloadUpdate
                 if !self.settings_state.checking && self.settings_state.update_available =>
             {
-                if let Some(ref installer) = self.settings_state.downloaded {
-                    if MessageBoxW(GetParent(self.edits[0]),w("Close Fynvi and open the verified installer? Select Launch Fynvi at the end to restart.").as_ptr(),w("Install update").as_ptr(), MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return true}
-                    if self.deck.is_some() {
-                        self.hub.fx.toast("Close playback before installing");
-                        return true;
-                    }
-                    self.settings_state.update_status = if installer.install().is_some() {
-                        PostMessageW(GetParent(self.edits[0]), WM_CLOSE, 0, 0);
-                        "Setup opened."
-                    } else {
-                        "Setup did not start. Check again or view the release."
-                    }
-                    .into();
+                if self.settings_state.downloaded.is_some() {
+                    self.hub.ctx.popup = Some(context::Popup::Sheet(context::Sheet::new(
+                        "Install update",
+                        "Fynvi closes and the verified installer opens. Select Launch Fynvi at the end to start it again.",
+                        vec![("Close and install", Some(Act::InstallUpdate)), ("Not now", None)],
+                    )));
                 } else {
                     self.settings_state.percent = 0;
                     self.settings_state.downloading = true;
+                    self.settings_state.update_failed = false;
                     self.settings_state.checking = true;
                     let serial = self.settings_state.serial;
                     let tx = self.tx.clone();
+                    let preview = self.hub.enabled("preview_updates");
                     thread::spawn(move || {
                         let _ = tx.send(Msg::Downloaded(
                             serial,
-                            update::download(|n, total| {
+                            update::download(preview, |n, total| {
                                 let _ = tx.send(Msg::Progress(
                                     serial,
                                     n.saturating_mul(100) / total.max(1),
@@ -1200,8 +1255,30 @@ impl Ui {
                     });
                 }
             }
+            Act::InstallUpdate => {
+                let Some(ref installer) = self.settings_state.downloaded else {
+                    return true;
+                };
+                if self.deck.is_some() {
+                    self.hub.fx.toast("Close playback before installing");
+                    return true;
+                }
+                match installer.install() {
+                    Ok(()) => {
+                        PostMessageW(GetParent(self.edits[0]), WM_CLOSE, 0, 0);
+                        self.settings_state.update_status = "Setup opened.".into();
+                    }
+                    Err((reason, keep)) => {
+                        self.settings_state.update_status = reason.into();
+                        if !keep {
+                            self.settings_state.update_failed = true;
+                            self.settings_state.downloaded = None;
+                        }
+                    }
+                }
+            }
             Act::DownloadUpdate => {}
-            Act::ReleasePage => update::open_release(),
+            Act::ReleasePage => update::open_release(self.hub.enabled("preview_updates")),
             Act::Repair => {
                 self.settings_state.repair_help = !self.settings_state.repair_help;
             }
@@ -1237,8 +1314,9 @@ impl Ui {
                     "You’re up to date.".into()
                 };
             }
-            Err(_) => {
-                self.settings_state.update_status = "Unable to check GitHub. Try again.".into()
+            Err(reason) => {
+                self.settings_state.update_failed = true;
+                self.settings_state.update_status = reason;
             }
         }
     }
@@ -1256,7 +1334,7 @@ impl Ui {
                 if let Some(api) = &self.api {
                     let parent = GetParent(self.edits[0]);
                     let mut r = RECT::default();
-                    GetClientRect(parent, &mut r);
+                    scale::client(parent, &mut r);
                     self.preview.clear();
                     self.hub.seerr = false;
                     self.web_home = web::Web::open(
@@ -1267,8 +1345,7 @@ impl Ui {
                     );
                     self.settings_state.dashboard_web = self.web_home.is_some();
                     if !self.settings_state.dashboard_web {
-                        self.settings_state.dashboard_status =
-                            "WebView2 unavailable. Repair the installation.".into();
+                        self.settings_state.dashboard_status = WEB_MISSING.into();
                     }
                 }
             }

@@ -1,5 +1,6 @@
 use super::*;
 use windows_sys::Win32::UI::HiDpi::*;
+const WM_RESCALED: u32 = WM_APP + 10;
 thread_local! {static CUSTOM:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 #[link(name = "dwmapi")]
 extern "system" {
@@ -75,12 +76,10 @@ unsafe fn caption(h: HWND, dc: HDC, w: i32) {
         return;
     }
     let d = Brush(dc);
-    let mut pt = POINT::default();
-    GetCursorPos(&mut pt);
-    ScreenToClient(h, &mut pt);
+    let pt = scale::cursor(h).unwrap_or((-1, -1));
     for i in 0..3 {
         let r = [w - 120 + i * 40, 0, 40, 32];
-        if inside(r, (pt.x, pt.y)) {
+        if inside(r, pt) {
             d.panel(r, if i == 2 { 0xc33c50 } else { 0x323944 }, 8);
         }
         d.glyph(
@@ -108,8 +107,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
             };
             ScreenToClient(h, &mut pt);
             let mut r = RECT::default();
-            GetClientRect(h, &mut r);
-            let (x, y) = (pt.x, pt.y);
+            scale::client(h, &mut r);
+            let (x, y) = (scale::unit(pt.x), scale::unit(pt.y));
             if IsZoomed(h) == 0 {
                 let code = match (x < 6, x >= r.right - 6, y < 6, y >= r.bottom - 6) {
                     (true, _, true, _) => HTTOPLEFT,
@@ -155,10 +154,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
         }
         WM_GETMINMAXINFO => {
             if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
-                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 360, y: 280 };
+                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: scale::px(360),
+                    y: scale::px(280),
+                };
                 return 0;
             }
-            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 952, y: 598 };
+            let least = &mut (*(l as *mut MINMAXINFO)).ptMinTrackSize;
+            *least = POINT {
+                x: scale::px(952),
+                y: scale::px(598),
+            };
+            if scale::factor() != 1. {
+                // A small screen with large scaling has fewer units than that.
+                if let Some(info) = work_area(h) {
+                    least.x = least.x.min(info.rcWork.right - info.rcWork.left);
+                    least.y = least.y.min(info.rcWork.bottom - info.rcWork.top);
+                }
+            }
             if custom_top_level(h) {
                 if let Some(info) = work_area(h) {
                     let bounds = &mut *(l as *mut MINMAXINFO);
@@ -176,11 +189,57 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
             }
             0
         }
+        WM_DPICHANGED => {
+            scale::set((p & 0xffff) as i32);
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<View>;
+            if !ptr.is_null() {
+                match (*ptr).try_borrow_mut() {
+                    Ok(mut view) => view.rescaled(),
+                    Err(_) => {
+                        PostMessageW(h, WM_RESCALED, 0, 0);
+                    }
+                }
+            }
+            let r = &*(l as *const RECT);
+            SetWindowPos(
+                h,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            PostMessageW(h, WM_APP, 0, 0);
+            0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            PostMessageW(h, WM_APP + 9, 0, 0);
+            DefWindowProcW(h, m, p, l)
+        }
+        // The command palette follows what is typed.
+        WM_COMMAND if p >> 16 == EN_CHANGE as usize => {
+            PostMessageW(h, WM_APP, 0, 0);
+            0
+        }
         WM_CTLCOLOREDIT => {
             SetTextColor(p as _, rgb(FG));
             SetBkColor(p as _, rgb(style::tone(PANEL)));
             SetDCBrushColor(p as _, rgb(style::tone(PANEL)));
             GetStockObject(DC_BRUSH) as _
+        }
+        WM_GETOBJECT => {
+            let first = !reader::listening();
+            let Some(answer) = reader::answer(h, p, l) else {
+                return DefWindowProcW(h, m, p, l);
+            };
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<View>;
+            if first && !ptr.is_null() {
+                if let Ok(view) = (*ptr).try_borrow() {
+                    describe(h, &view.ui);
+                }
+            }
+            answer
         }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -215,7 +274,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
 pub unsafe fn launch() {
     use windows_sys::Win32::System::Com::*;
     let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut gd = 0;
     let input = gp::GdiplusStartupInput {
         GdiplusVersion: 1,
@@ -253,10 +312,22 @@ pub unsafe fn launch() {
     if h.is_null() {
         return;
     }
+    scale::follow(h);
+    if scale::factor() != 1. {
+        if let Some(info) = work_area(h) {
+            let (r, mut at) = (info.rcWork, RECT::default());
+            GetWindowRect(h, &mut at);
+            let a = scale::px(1180).min(r.right - r.left - 40);
+            let b = scale::px(774).min(r.bottom - r.top - 25);
+            let x = at.left.clamp(r.left, r.right - a);
+            let y = at.top.clamp(r.top, r.bottom - b);
+            SetWindowPos(h, null_mut(), x, y, a, b, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+    }
     // Windows supplies WS_CAPTION when creating an overlapped window.
     // Apply our frame after creation, before the first show.
     frame_mode(h, true);
-    let f = font(17, false);
+    let f = font(scale::px(17), false);
     let edits = std::array::from_fn(|i| {
         let e = CreateWindowExW(
             0,
@@ -300,6 +371,7 @@ pub unsafe fn launch() {
         hub: Default::default(),
         reels: Vec::new(),
         hero_cache: None,
+        title_backdrop: None,
         scroll_clock: None,
         scroll_motion: Default::default(),
         prefs: session::prefs(),
@@ -326,6 +398,8 @@ pub unsafe fn launch() {
         busy: false,
         load_cancel: None,
         key_focus: None,
+        focus: Default::default(),
+        play_failed: false,
         status: String::new(),
         mouse: (-1, -1),
         hits: vec![],
@@ -334,7 +408,9 @@ pub unsafe fn launch() {
         art_retry: Default::default(),
         art_retry_visible: None,
         gen: 0,
-        jobs: 0,
+        art_jobs: Default::default(),
+        art_serial: 0,
+        art_wanted: vec![],
         sky: Image::dusk(),
     };
     if !cfg!(test) {
@@ -363,6 +439,7 @@ pub unsafe fn launch() {
         }
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
+        timing::mark("window_shown", 0);
         PostMessageW(h, WM_APP, 0, 0);
     } else {
         PostMessageW(h, WM_APP, 0, 0);
@@ -405,9 +482,8 @@ pub unsafe fn launch() {
         }
         if CUSTOM.get() && m.hwnd == h && matches!(m.message, WM_LBUTTONUP | WM_MOUSEMOVE) {
             let mut r = RECT::default();
-            GetClientRect(h, &mut r);
-            let x = m.lParam as i16 as i32;
-            let y = (m.lParam >> 16) as i16 as i32;
+            scale::client(h, &mut r);
+            let (x, y) = scale::point(m.lParam);
             let over = x >= r.right - 120 && y < 32;
             if m.message == WM_LBUTTONUP && over {
                 let cmd = if x >= r.right - 40 {
@@ -423,11 +499,11 @@ pub unsafe fn launch() {
                 continue;
             }
             if m.message == WM_MOUSEMOVE && (over || u.mouse.0 >= r.right - 120 && u.mouse.1 < 32) {
-                if guard.native.is_some() {
+                if guard.buffer.rendered == (0, 0) {
                     InvalidateRect(h, null(), 0);
                 } else {
                     let dc = GetDC(h);
-                    BitBlt(
+                    scale::blit(
                         dc,
                         r.right - 120,
                         0,
@@ -438,10 +514,14 @@ pub unsafe fn launch() {
                         0,
                         SRCCOPY,
                     );
+                    scale::prepare(dc);
                     caption(h, dc, r.right);
                     ReleaseDC(h, dc);
                 }
             }
+        }
+        if m.message == WM_RESCALED && m.hwnd == h {
+            guard.rescaled();
         }
         let u = &mut guard.ui;
         match m.message {
@@ -452,31 +532,23 @@ pub unsafe fn launch() {
                     WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
                 ) =>
             {
-                draw = u.popup_input(
-                    code,
-                    m.wParam,
-                    (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32),
-                );
+                draw = u.popup_input(code, m.wParam, scale::point(m.lParam));
             }
             WM_RBUTTONUP
                 if m.hwnd == h
-                    && u.deck.as_ref().is_none_or(|d| {
-                        d.docked
-                            && !d.dock_contains((
-                                m.lParam as i16 as i32,
-                                (m.lParam >> 16) as i16 as i32,
-                            ))
-                    }) =>
+                    && u.deck
+                        .as_ref()
+                        .is_none_or(|d| d.docked && !d.dock_contains(scale::point(m.lParam))) =>
             {
                 SetFocus(h);
-                u.popup_at((m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32));
+                u.popup_at(scale::point(m.lParam));
             }
             WM_KEYDOWN
                 if m.hwnd == h
                     && u.deck.as_ref().is_none_or(|d| d.docked)
                     && (m.wParam == 93 || m.wParam == 121 && GetKeyState(16) < 0) =>
             {
-                u.popup_at(u.mouse);
+                u.focus_menu();
             }
             WM_KEYDOWN
                 if m.wParam == 118
@@ -492,7 +564,7 @@ pub unsafe fn launch() {
             WM_TIMER if m.hwnd == h && u.web_home.is_some() => {
                 draw = u.poll();
                 let mut rc = RECT::default();
-                GetClientRect(h, &mut rc);
+                scale::client(h, &mut rc);
                 if IsIconic(h) == 0
                     && u.web_home
                         .as_mut()
@@ -501,16 +573,17 @@ pub unsafe fn launch() {
                     u.web_home = None;
                     if u.settings_state.dashboard_web {
                         u.settings_state.dashboard_web = false;
-                        u.settings_state.dashboard_status =
-                            "Unable to start Jellyfin Dashboard. Check the WebView2 runtime."
-                                .into();
+                        u.settings_state.dashboard_status = WEB_MISSING.into();
                         u.hub.fx.toast("Unable to start Jellyfin dashboard.");
                     }
-                    u.status = "Unable to start Jellyfin Web. Check the WebView2 runtime.".into();
+                    u.status = WEB_MISSING.into();
                     draw = true;
                 }
             }
             WM_APP if m.hwnd == h => {}
+            WM_RESCALED if m.hwnd == h => {}
+            reader::MESSAGE if m.hwnd == h => u.assisted(m.wParam, m.lParam),
+            code if code == WM_APP + 9 => style::apply(&u.hub.config),
             frame_clock::FRAME if m.hwnd == h => {
                 draw = IsIconic(h) == 0 && (u.animate() | std::mem::take(&mut frame_dirty));
             }
@@ -560,10 +633,8 @@ pub unsafe fn launch() {
                 u.deck.as_mut().unwrap().wheel((m.wParam >> 16) as i16)
             }
             WM_LBUTTONDOWN if u.deck.as_ref().is_some_and(|d| !d.pip_active()) && m.hwnd == h => {
-                u.deck
-                    .as_mut()
-                    .unwrap()
-                    .press(m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
+                u.deck.as_mut().unwrap().press(pt.0, pt.1);
             }
             code if code == WM_APP + 8 => {
                 if let Some(d) = u.deck.as_mut() {
@@ -591,11 +662,11 @@ pub unsafe fn launch() {
                 if u.deck.as_ref().is_some_and(|d| !d.pip_active()) && m.hwnd == h =>
             {
                 let d = u.deck.as_mut().unwrap();
+                let pt = scale::point(m.lParam);
                 if m.message == WM_MOUSEMOVE {
-                    let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
                     draw = d.point(pt);
                 } else {
-                    d.click(m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32)
+                    d.click(pt.0, pt.1)
                 }
             }
             code if code == WM_APP + 1 && m.hwnd == h && u.deck.is_none() => {
@@ -610,14 +681,10 @@ pub unsafe fn launch() {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE
                 if m.hwnd == h
                     && u.deck.as_ref().is_some_and(|d| {
-                        d.dock_captured()
-                            || d.dock_contains((
-                                m.lParam as i16 as i32,
-                                (m.lParam >> 16) as i16 as i32,
-                            ))
+                        d.dock_captured() || d.dock_contains(scale::point(m.lParam))
                     }) =>
             {
-                let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
                 let d = u.deck.as_mut().unwrap();
                 match m.message {
                     WM_LBUTTONDOWN => d.dock_press(pt),
@@ -635,23 +702,23 @@ pub unsafe fn launch() {
                     && u.settings
                     && !u.activity.open
                     && u.web_home.is_none()
-                    && u.settings_state.scroll_track.is_some_and(|r| {
-                        inside(r, (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32))
-                    }) =>
+                    && u.settings_state
+                        .scroll_track
+                        .is_some_and(|r| inside(r, scale::point(m.lParam))) =>
             {
                 u.settings_state.dragging = true;
                 SetCapture(h);
-                u.settings_drag((m.lParam >> 16) as i16 as i32);
+                u.settings_drag(scale::point(m.lParam).1);
             }
             WM_MOUSEMOVE | WM_LBUTTONUP if m.hwnd == h && u.settings_state.dragging => {
-                u.settings_drag((m.lParam >> 16) as i16 as i32);
+                u.settings_drag(scale::point(m.lParam).1);
                 if m.message == WM_LBUTTONUP || GetKeyState(1) >= 0 {
                     u.settings_state.dragging = false;
                     ReleaseCapture();
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP if m.hwnd == h => {
-                let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
                 let hit = |p| {
                     u.hits.iter().rev().position(|(r, _)| {
                         inside(*r, p)
@@ -683,6 +750,7 @@ pub unsafe fn launch() {
                 ));
                 if m.message == WM_LBUTTONUP {
                     u.key_focus = None;
+                    u.focus.origin = None;
                     if GetFocus() == edits[3] {
                         SetFocus(h);
                         draw = true;
@@ -707,7 +775,8 @@ pub unsafe fn launch() {
                 u.action(Act::Back);
             }
             WM_KEYDOWN if u.quick && m.wParam == 13 && GetFocus() == edits[3] => {
-                u.action(Act::Search);
+                let act = u.palette_enter();
+                u.action(act);
             }
             WM_KEYDOWN
                 if m.wParam == 82
@@ -733,6 +802,14 @@ pub unsafe fn launch() {
             {
                 u.activate_focus();
             }
+            WM_KEYDOWN
+                if matches!(m.wParam, 37..=40)
+                    && GetFocus() == h
+                    && u.hub.pending.is_none()
+                    && (!u.activity.open || m.wParam & 1 == 0)
+                    && u.focus_key(h, m.wParam) => {}
+            // From the palette's text to the commands under it.
+            WM_KEYDOWN if u.quick && m.wParam == 40 => u.focus_step(h, false),
             WM_KEYDOWN if u.activity.open => match m.wParam {
                 27 => u.action(Act::Back),
                 116 => u.action(Act::ActivityRefresh),
@@ -750,6 +827,12 @@ pub unsafe fn launch() {
                     && u.detail.is_none() =>
             {
                 u.action(Act::Focus)
+            }
+            // A title page has no search field of its own.
+            WM_KEYDOWN
+                if m.wParam == 70 && GetKeyState(17) < 0 && u.detail.is_some() && !u.settings =>
+            {
+                u.action(Act::QuickPalette)
             }
             WM_KEYDOWN
                 if matches!(m.wParam, 37 | 39)
@@ -793,6 +876,13 @@ pub unsafe fn launch() {
             WM_KEYDOWN if m.wParam == 116 => u.action(Act::Reload),
             WM_KEYDOWN if matches!(m.wParam, 33 | 34) => {
                 draw = u.scroll_by(if m.wParam == 33 { -460 } else { 460 });
+            }
+            WM_KEYDOWN if matches!(m.wParam, 35 | 36) && GetFocus() == h => {
+                draw = u.scroll_by(if m.wParam == 36 {
+                    -1_000_000
+                } else {
+                    1_000_000
+                });
             }
             _ => {
                 drop(guard);
@@ -935,7 +1025,12 @@ impl Surface {
             rendered: (0, 0),
         }
     }
+    /// Room for `w` by `h` units, drawn in units.
     pub(crate) unsafe fn reserve(&mut self, dc: HDC, w: i32, h: i32) -> bool {
+        scale::prepare(self.dc);
+        self.reserve_pixels(dc, scale::px(w), scale::px(h))
+    }
+    pub(crate) unsafe fn reserve_pixels(&mut self, dc: HDC, w: i32, h: i32) -> bool {
         if self.dc.is_null() {
             return false;
         }
@@ -986,6 +1081,12 @@ impl Drop for Surface {
         }
     }
 }
+/// The size of the window's inside in pixels.
+unsafe fn pixels(h: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    GetClientRect(h, &mut r);
+    (r.right, r.bottom)
+}
 struct View {
     desktop: desktop::Desktop,
     ui: Ui,
@@ -994,8 +1095,57 @@ struct View {
     native_failed: bool,
 }
 impl View {
-    unsafe fn gpu(&mut self, h: HWND, mut rows: i32) -> bool {
-        let size = self.buffer.rendered;
+    /// Everything that was drawn for the previous display scaling goes.
+    unsafe fn rescaled(&mut self) {
+        self.buffer.rendered = (0, 0);
+        self.native = None;
+        let u = &mut self.ui;
+        u.hero_cache = None;
+        u.title_backdrop = None;
+        let f = font(scale::px(17), false);
+        let old = SendMessageW(u.edits[0], WM_GETFONT, 0, 0);
+        for e in u.edits {
+            SendMessageW(e, WM_SETFONT, f as _, 1);
+        }
+        DeleteObject(old as _);
+        if let Some(deck) = &mut u.deck {
+            deck.rescaled();
+        }
+    }
+    unsafe fn renderer(&mut self, h: HWND) -> Option<&mut native::NativeRenderer> {
+        if self.native.is_none() {
+            self.native = native::NativeRenderer::new(h, pixels(h)).ok();
+        }
+        self.native.as_mut()
+    }
+    /// Draw Settings, a library grid or a title page with Direct2D.
+    unsafe fn draw_native(&mut self, h: HWND, w: i32, height: i32) -> bool {
+        if self.renderer(h).is_none() {
+            return false;
+        }
+        let u = &mut self.ui;
+        u.settings_state.native_active = true;
+        let settings = u.settings;
+        let page = || {
+            let brush = Brush::native();
+            u.render(&brush, w, height);
+            if u.past_end() {
+                u.render(&brush, w, height);
+            }
+            u.draw_focus(&brush, w, height);
+            caption(h, null_mut(), w);
+        };
+        let scene = if settings {
+            native::record(w, height, page)
+        } else {
+            native::record_compatible(w, height, page)
+        };
+        self.native
+            .as_mut()
+            .is_some_and(|r| r.draw(&scene, pixels(h)))
+    }
+    unsafe fn gpu(&mut self, h: HWND, rows: i32) -> bool {
+        let size = pixels(h);
         if !self.ui.hub.enabled("gpu")
             || self.desktop.failed
             || RESIZING.get()
@@ -1004,19 +1154,15 @@ impl View {
             || self.ui.api.is_none()
             || self.ui.edits.iter().any(|e| IsWindowVisible(*e) != 0)
         {
-            self.desktop.gpu = None;
+            self.native = None;
             return false;
         }
-        if self.desktop.gpu.as_ref().is_none_or(|g| g.size != size) {
-            self.desktop.gpu = None;
-            self.desktop.gpu = desktop::Gpu::new(h, size).ok();
-            rows = size.1;
-        }
-        let ok = self.desktop.gpu.as_ref().is_some_and(|g| {
-            g.display(self.buffer.bits, (self.buffer.capacity.0 * 4) as u32, rows)
-        });
+        let (bits, pitch) = (self.buffer.bits, (self.buffer.capacity.0 * 4) as u32);
+        let ok = self
+            .renderer(h)
+            .is_some_and(|r| r.display(size, bits, pitch, scale::px(rows)));
         if !ok {
-            self.desktop.gpu = None;
+            self.native = None;
             self.desktop.failed = true;
         }
         ok
@@ -1047,7 +1193,7 @@ impl View {
             }
             let dc = GetDC(h);
             let top = y.max(0);
-            BitBlt(dc, x, top, a, b + y - top, self.buffer.dc, x, top, SRCCOPY);
+            scale::blit(dc, x, top, a, b + y - top, self.buffer.dc, x, top, SRCCOPY);
             ReleaseDC(h, dc);
         }
     }
@@ -1062,17 +1208,17 @@ impl View {
         }
         let (bw, bh) = self.buffer.rendered;
         let rect = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + height,
+            left: scale::px(x),
+            top: scale::px(y),
+            right: scale::px(x + w),
+            bottom: scale::px(y + height),
         };
         // WS_CLIPCHILDREN excludes the new video region, including its curved edges.
         let dc = GetDC(h);
         if dc.is_null()
             || x + w > bw
             || y + height > bh
-            || BitBlt(dc, x, y, w, height, self.buffer.dc, x, y, SRCCOPY) == 0
+            || scale::blit(dc, x, y, w, height, self.buffer.dc, x, y, SRCCOPY) == 0
         {
             InvalidateRect(h, &rect, 0);
         }
@@ -1082,17 +1228,17 @@ impl View {
     }
     unsafe fn present(&mut self, h: HWND, dc: HDC, force: bool) {
         let mut rect = RECT::default();
-        GetClientRect(h, &mut rect);
+        scale::client(h, &mut rect);
         let (w, height) = (rect.right, rect.bottom);
         if w <= 0 || height <= 0 || IsIconic(h) != 0 || dc.is_null() {
             return;
         }
-        // Settings is the first migrated screen. Never draw across native
-        // edit controls, WebView2 or the embedded video window.
-        let eligible = !cfg!(test)
-            && w >= 640
+        // Home and everything that samples the picture behind it stay on the
+        // processor path. Never draw across native edit controls, WebView2 or
+        // the embedded video window.
+        let eligible = w >= 640
             && height >= 380
-            && self.ui.settings
+            && (self.ui.settings && self.ui.hub.ctx.popup.is_none() || self.ui.native_page())
             && self.ui.hub.editing.is_empty()
             && self.ui.hub.pending.is_none()
             && self.ui.hub.fx.startup.is_none()
@@ -1101,39 +1247,23 @@ impl View {
             && self.ui.deck.is_none()
             && !RESIZING.get()
             && self.ui.hub.enabled("gpu");
-        if eligible && !self.native_failed {
-            self.desktop.gpu = None;
-            if self.native.is_none() {
-                self.native = native::NativeRenderer::new(h, (w, height)).ok();
-            }
-            if let Some(renderer) = self.native.as_mut() {
-                self.ui.settings_state.native_active = true;
-                let u = &mut self.ui;
-                let scene = native::record(w, height, || {
-                    let brush = Brush::native();
-                    u.render(&brush, w, height);
-                    u.draw_focus(&brush, w, height);
-                    caption(h, null_mut(), w);
-                });
-                if renderer.draw(&scene) {
-                    if u.spotlight.is_none() && u.preview.selected() {
-                        u.preview.clear();
-                    }
-                    self.buffer.rendered = (0, 0);
-                    return;
+        if !eligible {
+            self.native_failed = false;
+        } else if !self.native_failed {
+            if self.draw_native(h, w, height) {
+                if self.ui.spotlight.is_none() && self.ui.preview.selected() {
+                    self.ui.preview.clear();
                 }
+                self.buffer.rendered = (0, 0);
+                return;
             }
             // EndDraw/device loss: immediately fall back to the proven path,
-            // and retry on the next visit rather than looping on failure.
+            // and retry on a later screen rather than looping on failure.
+            self.native = None;
             self.native_failed = true;
         }
-        if self.native.take().is_some() {
-            self.buffer.rendered = (0, 0);
-        }
-        if !self.ui.settings || !self.ui.hub.enabled("gpu") {
-            self.native_failed = false;
-        }
-        self.ui.settings_state.native_active = false;
+        // A menu over the page is no reason to report another renderer.
+        self.ui.settings_state.native_active &= self.ui.hub.ctx.popup.is_some();
         let u = &mut self.ui;
         let buf = &mut self.buffer;
         if let Some(web) = u.web_home.as_mut() {
@@ -1146,6 +1276,7 @@ impl View {
         }
         if w < 640 || height < 380 || !buf.reserve(dc, w, height) {
             let brush = CreateSolidBrush(rgb(BG));
+            GetClientRect(h, &mut rect);
             FillRect(dc, &rect, brush);
             DeleteObject(brush);
             return;
@@ -1156,9 +1287,7 @@ impl View {
             if u.spotlight.is_none() && u.preview.selected() {
                 u.preview.clear()
             }
-            if !u.busy && u.scroll > u.limit {
-                u.scroll = u.limit;
-                u.target = u.scroll;
+            if u.past_end() {
                 u.render(&Brush(buf.dc), w, height);
                 if u.spotlight.is_none() && u.preview.selected() {
                     u.preview.clear()
@@ -1170,13 +1299,21 @@ impl View {
         }
         // Exposure paints can reuse the uploaded frame. gpu() forces a full upload on resize or device creation.
         if !self.gpu(h, if redraw { height } else { 0 }) {
-            BitBlt(dc, 0, 0, w, height, self.buffer.dc, 0, 0, SRCCOPY);
+            scale::blit(dc, 0, 0, w, height, self.buffer.dc, 0, 0, SRCCOPY);
         }
         if let Some(deck) = self.ui.deck.as_mut().filter(|d| d.docked) {
             let old = deck.dock_bounds();
             deck.draw_docked(h, w, height);
             self.restore_exposed(h, old);
         }
+    }
+}
+/// Keep the list for screen readers in step, once one has asked.
+unsafe fn describe(h: HWND, ui: &Ui) {
+    if reader::listening() {
+        let mut r = RECT::default();
+        scale::client(h, &mut r);
+        reader::update(ui.described(r.right, r.bottom));
     }
 }
 // The pointer is installed only while the boxed state is alive. A nested
@@ -1194,10 +1331,48 @@ unsafe fn repaint(h: HWND, paint_dc: HDC, force: bool) {
     } else {
         paint_dc
     };
+    let began = std::time::Instant::now();
     view.present(h, dc, force);
+    describe(h, &view.ui);
+    let code = if view.ui.scrolling() {
+        "scroll"
+    } else {
+        "frame"
+    };
+    timing::mark(code, began.elapsed().as_micros() as u64);
     if paint_dc.is_null() {
         ReleaseDC(h, dc);
     }
+}
+/// A library page is drawn by Direct2D. Losing the device shows the same page
+/// from the processor at once, and Direct2D returns after another screen.
+#[cfg(test)]
+unsafe fn native_fallback_check(h: HWND, state: &RefCell<View>) {
+    let mut client = RECT::default();
+    GetClientRect(h, &mut client);
+    let by_processor = || {
+        repaint(h, null_mut(), true);
+        let view = state.borrow();
+        assert!(view.ui.hits.iter().any(|(_, a)| matches!(a, Act::Open(_))));
+        assert_eq!(view.native_failed, view.buffer.rendered != (0, 0));
+        view.native_failed
+    };
+    let library = (Page::Browse("Movies".into(), String::new(), 0), 0);
+    state.borrow_mut().ui.stack.push(library.clone());
+    assert!(!by_processor());
+    state.borrow_mut().native.as_mut().unwrap().lose_device();
+    assert!(by_processor());
+    assert_eq!(
+        state.borrow().buffer.rendered,
+        (client.right, client.bottom)
+    );
+    assert!(by_processor(), "a lost device is not retried every frame");
+    state.borrow_mut().ui.stack.pop();
+    repaint(h, null_mut(), true);
+    state.borrow_mut().ui.stack.push(library);
+    assert!(!by_processor());
+    state.borrow_mut().ui.stack.pop();
+    repaint(h, null_mut(), true);
 }
 #[cfg(test)]
 unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
@@ -1262,6 +1437,7 @@ unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
             && r[2] == 38));
         eprintln!("Synchronous frame {} x {}", rect.right, rect.bottom);
     };
+    native_fallback_check(h, state);
     SendMessageW(h, WM_ENTERSIZEMOVE, 0, 0);
     for (w, b) in [
         (1180, 774),
@@ -1287,6 +1463,29 @@ unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
     }
     SendMessageW(h, WM_EXITSIZEMOVE, 0, 0);
     verify();
+    // Moving to a screen at 150% and back: the same layout on more pixels.
+    for (dpi, w, b) in [(144, 1770, 1161), (96, 1180, 774)] {
+        let to = RECT {
+            right: w,
+            bottom: b,
+            ..Default::default()
+        };
+        SendMessageW(h, WM_DPICHANGED, dpi, &to as *const RECT as isize);
+        let v = state.borrow();
+        // Windows holds the window to a screen that is smaller than this.
+        let (w, b) = (
+            w.min(GetSystemMetrics(SM_CXMAXTRACK)),
+            b.min(GetSystemMetrics(SM_CYMAXTRACK)),
+        );
+        assert_eq!(pixels(h), (w, b));
+        let mut units = RECT::default();
+        scale::client(h, &mut units);
+        assert_eq!(v.buffer.rendered, (units.right, units.bottom));
+        let edge = scale::in_pixels(v.buffer.dc, || GetPixel(v.buffer.dc, w - 2, b - 2));
+        assert_eq!(edge, rgb(style::tone(BG)), "margins are filled at {dpi}");
+        let settings = v.ui.hits.iter().find(|(_, a)| matches!(a, Act::Settings));
+        assert_eq!(settings.unwrap().0[0], units.right - 174);
+    }
     // A hidden parent lets Windows really maximise and restore the child
     // without displaying the test on the user's desktop.
     let parent = CreateWindowExW(

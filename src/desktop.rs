@@ -5,85 +5,9 @@ use std::{
 };
 use windows::Win32::{
     Foundation::HWND as Handle,
-    Graphics::{
-        Direct2D::{Common::*, *},
-        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-    },
     System::Com::*,
     UI::{Input::XboxController::*, Shell::*},
 };
-pub struct Gpu {
-    target: ID2D1HwndRenderTarget,
-    frame: ID2D1Bitmap,
-    pub size: (i32, i32),
-}
-impl Gpu {
-    pub unsafe fn new(h: HWND, size: (i32, i32)) -> windows::core::Result<Self> {
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let pixel = D2D_SIZE_U {
-            width: size.0 as _,
-            height: size.1 as _,
-        };
-        let format = D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_IGNORE,
-        };
-        let target = factory.CreateHwndRenderTarget(
-            &D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,
-                pixelFormat: format,
-                dpiX: 96.,
-                dpiY: 96.,
-                ..Default::default()
-            },
-            &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd: Handle(h),
-                pixelSize: pixel,
-                // The UI clock schedules submissions; don't block a second
-                // time in EndDraw waiting for a refresh. DWM composites them.
-                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-            },
-        )?;
-        let frame = target.CreateBitmap(
-            pixel,
-            None,
-            0,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: format,
-                dpiX: 96.,
-                dpiY: 96.,
-            },
-        )?;
-        Ok(Self {
-            target,
-            frame,
-            size,
-        })
-    }
-    pub unsafe fn display(&self, bits: *mut std::ffi::c_void, pitch: u32, rows: i32) -> bool {
-        if rows > 0 {
-            GdiFlush();
-            let rect = D2D_RECT_U {
-                left: 0,
-                top: 0,
-                right: self.size.0 as u32,
-                bottom: rows.clamp(1, self.size.1) as u32,
-            };
-            if self.frame.CopyFromMemory(Some(&rect), bits, pitch).is_err() {
-                return false;
-            }
-        }
-        self.target.BeginDraw();
-        self.target.DrawBitmap(
-            &self.frame,
-            None,
-            1.,
-            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            None,
-        );
-        self.target.EndDraw(None, None).is_ok()
-    }
-}
 const DISCORD_APP_ID: &str = "1587456057171648657";
 #[allow(clippy::too_many_arguments)]
 pub fn activity(
@@ -169,7 +93,6 @@ pub fn presence(initial: Value) -> Sender<Value> {
 }
 #[derive(Default)]
 pub struct Desktop {
-    pub gpu: Option<Gpu>,
     pub failed: bool,
     task: Option<ITaskbarList3>,
     show: bool,
@@ -302,7 +225,7 @@ impl Desktop {
         }
         let (x, y) = u.mouse;
         let mut r = RECT::default();
-        GetClientRect(h, &mut r);
+        scale::client(h, &mut r);
         let mut pt = (x, y);
         if pressed & 15 != 0 {
             let (dx, dy) = match pressed & 15 {

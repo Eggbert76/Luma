@@ -14,6 +14,10 @@ pub fn accent() -> u32 {
     [0x68ead1, 0xb69bff, 0x7dcaff, 0xffb981, 0xff92b8, 0xe1e4ed][COLOUR.get()]
 }
 pub const PANEL: u32 = 0x191f2a;
+/// Scrollbars, progress tracks and field outlines: at least 3:1 on every theme.
+pub const TRACK: u32 = 0x6b7488;
+/// Text that reports a problem.
+pub const ALERT: u32 = 0xffb491;
 pub type Box4 = [i32; 4];
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -30,13 +34,24 @@ pub(crate) fn text_weight(size: i32, bold: bool) -> i32 {
         600
     }
 }
+/// Away from 100%, text has room for the real semibold. At 100%, Windows
+/// thickens the regular weight by one pixel, which is what 4.4 looks like.
+pub(crate) fn real_semibold() -> bool {
+    scale::factor() != 1.
+}
 pub unsafe fn font(size: i32, bold: bool) -> HFONT {
+    let weight = text_weight(size, bold);
+    let family = if weight == 600 && real_semibold() {
+        "Segoe UI Semibold"
+    } else {
+        "Segoe UI"
+    };
     CreateFontW(
         -size,
         0,
         0,
         0,
-        text_weight(size, bold),
+        weight,
         0,
         0,
         0,
@@ -45,10 +60,10 @@ pub unsafe fn font(size: i32, bold: bool) -> HFONT {
         0,
         5,
         0,
-        w("Segoe UI").as_ptr(),
+        w(family).as_ptr(),
     )
 }
-struct FontCache(std::collections::HashMap<(i32, bool), HFONT>);
+struct FontCache(std::collections::HashMap<(i32, bool, bool), HFONT>);
 impl Drop for FontCache {
     fn drop(&mut self) {
         unsafe {
@@ -62,12 +77,13 @@ thread_local! { static LABEL_FONTS: std::cell::RefCell<FontCache> = std::cell::R
 unsafe fn label_font(size: i32, bold: bool) -> HFONT {
     LABEL_FONTS.with(|cache| {
         let mut c = cache.borrow_mut();
-        if c.0.len() >= 96 && !c.0.contains_key(&(size, bold)) {
+        let key = (size, bold, real_semibold());
+        if c.0.len() >= 96 && !c.0.contains_key(&key) {
             for (_, f) in c.0.drain() {
                 DeleteObject(f);
             }
         }
-        *c.0.entry((size, bold)).or_insert_with(|| font(size, bold))
+        *c.0.entry(key).or_insert_with(|| font(size, bold))
     })
 }
 fn visible(dc: HDC, [x, y, w, h]: Box4) -> bool {
@@ -122,8 +138,94 @@ impl CardDc {
         })
     }
 }
+/// Brightness of a colour from 0 to 255, weighted roughly as the eye sees it.
+pub fn brightness(c: u32) -> u32 {
+    ((c >> 16 & 255) * 2 + (c >> 8 & 255) * 5 + (c & 255)) / 8
+}
+/// Opacity of an extra layer of `tint` that brings artwork as bright as `glare`
+/// down to `target`, when `covered` percent of it is hidden already. Zero for
+/// artwork that is dark enough.
+pub fn veil(glare: u32, target: u32, covered: u32, tint: u32) -> u32 {
+    let tint = brightness(tint).min(target - 1);
+    if glare <= target {
+        return 0;
+    }
+    // The share of the artwork that may still show through both layers.
+    let share = 255 * (target - tint) / (glare - tint);
+    255u32.saturating_sub(share * 100 / (100 - covered))
+}
+#[test]
+fn veil_only_covers_bright_artwork() {
+    assert_eq!(veil(90, 96, 0, 0), 0);
+    assert_eq!(veil(120, 96, 25, 0), 0);
+    assert!(veil(255, 96, 25, 0) > veil(180, 96, 25, 0));
+    for tint in [0u32, 0x303030] {
+        let a = veil(255, 96, 0, tint);
+        let shown = (255 * (255 - a) + brightness(tint) * a) / 255;
+        assert!((93..=97).contains(&shown), "{shown}");
+    }
+}
+/// Relative luminance, as WCAG contrast uses it.
+pub fn luminance(c: u32) -> f32 {
+    let f = |shift: u32| {
+        let v = (c >> shift & 255) as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
+}
 pub struct Brush(pub HDC);
 impl Brush {
+    /// Outline drawn just inside `rect`, following its rounded corners.
+    pub unsafe fn ring(&self, [x, y, w, h]: Box4, argb: u32, corner: i32, width: i32) {
+        if w <= width || h <= width {
+            return;
+        }
+        let radius = corner.clamp(0, w.min(h)) as f32 / 2.;
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::Ring {
+                rect: [x, y, w, h],
+                argb,
+                radius,
+                width,
+            });
+            return;
+        }
+        let (mut g, mut path, mut pen) = (null_mut(), null_mut(), null_mut());
+        if gp::GdipCreateFromHDC(self.0, &mut g) != 0 {
+            return;
+        }
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
+        gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf);
+        let half = width as f32 / 2.;
+        let c = (2. * (radius - half)).max(1.);
+        let (x, y) = (x as f32 + half, y as f32 + half);
+        let (w, h) = ((w - width) as f32, (h - width) as f32);
+        if gp::GdipCreatePath(gp::FillModeWinding, &mut path) == 0
+            && gp::GdipCreatePen1(argb, width as f32, gp::UnitPixel, &mut pen) == 0
+        {
+            for (ax, ay, start) in [
+                (x, y, 180.),
+                (x + w - c, y, 270.),
+                (x + w - c, y + h - c, 0.),
+                (x, y + h - c, 90.),
+            ] {
+                gp::GdipAddPathArc(path, ax, ay, c, c, start, 90.);
+            }
+            gp::GdipClosePathFigure(path);
+            gp::GdipDrawPath(g, pen, path);
+        }
+        if !pen.is_null() {
+            gp::GdipDeletePen(pen);
+        }
+        if !path.is_null() {
+            gp::GdipDeletePath(path);
+        }
+        gp::GdipDeleteGraphics(g);
+    }
     // Only migrated screens receive a native brush. Legacy paths continue to
     // use a valid memory DC, including player overlays and bitmap artwork.
     pub fn native() -> Self {
@@ -138,6 +240,21 @@ impl Brush {
             IntersectClipRect(self.0, x, y, x + w, y + h);
             saved
         }
+    }
+    /// Cut a card or portrait to its rounded outline until `unclip`.
+    pub unsafe fn round_clip(&self, [x, y, w, h]: Box4, corner: i32) -> i32 {
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::PushRound(
+                [x, y, w, h],
+                corner as f32 / 2.,
+            ));
+            return 0;
+        }
+        let saved = SaveDC(self.0);
+        let region = scale::round_region(self.0, [x, y, w, h], corner);
+        SelectClipRgn(self.0, region);
+        DeleteObject(region);
+        saved
     }
     pub unsafe fn unclip(&self, saved: i32) {
         if self.0.is_null() {
@@ -197,8 +314,10 @@ impl Brush {
             return;
         }
         if self.0.is_null() {
+            // GDI fills square panels one pixel further right and down.
+            let edge = (r == 0 && native::compatible()) as i32;
             native::submit(fynvi_core::scene::Command::Fill {
-                rect: [x, y, a, b],
+                rect: [x, y, a + edge, b + edge],
                 argb: 0xff000000 | style::tone(c),
                 radius: r.clamp(0, a.min(b)) as f32 / 2.,
             });
@@ -261,6 +380,23 @@ impl Brush {
             first = end;
         }
     }
+    /// The lines that `text` needs at this width; its own line breaks stay.
+    pub unsafe fn lines(&self, text: &str, size: i32, width: i32) -> Vec<String> {
+        let mut lines = vec![];
+        for part in text.trim().lines() {
+            let mut line = String::new();
+            for word in part.split_whitespace() {
+                let next = format!("{line}{}{word}", if line.is_empty() { "" } else { " " });
+                if !line.is_empty() && self.label_width(&next, size, false) > width {
+                    lines.push(std::mem::replace(&mut line, word.to_owned()));
+                } else {
+                    line = next;
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
     pub unsafe fn label_width(&self, text: &str, size: i32, bold: bool) -> i32 {
         let dc = if self.0.is_null() {
             GetDC(null_mut())
@@ -269,6 +405,9 @@ impl Brush {
         };
         if dc.is_null() {
             return text.chars().count() as i32 * size / 2;
+        }
+        if self.0.is_null() {
+            scale::prepare(dc);
         }
         let old = SelectObject(dc, label_font(size, bold));
         let text = w(text);
@@ -289,7 +428,8 @@ impl Brush {
         bold: bool,
         center: bool,
     ) {
-        if self.0.is_null() {
+        let c = style::ink(c);
+        if self.0.is_null() && !native::compatible() {
             native::submit(fynvi_core::scene::Command::Text {
                 rect: [x, y, a, b],
                 text: s.to_owned(),
@@ -301,34 +441,69 @@ impl Brush {
             });
             return;
         }
-        if !visible(self.0, [x, y, a, b]) {
+        let native = self.0.is_null();
+        if native && !native::visible([x, y, a, b]) || !native && !visible(self.0, [x, y, a, b]) {
             return;
         }
+        // Direct2D gets the same lines at the same height, measured with GDI.
+        let measure = native.then(|| CardDc::acquire(null_mut()));
+        let dc = measure.as_ref().map_or(self.0, |d| d.0);
+        let state = measure.as_ref().map_or(0, |_| SaveDC(dc));
+        if state != 0 {
+            scale::prepare(dc);
+        }
         let f = label_font(size, bold);
-        let prev = SelectObject(self.0, f);
-        SetTextColor(self.0, rgb(c));
-        SetBkMode(self.0, 1);
-        let mut rect = RECT {
-            left: x,
-            top: y,
-            right: x + a,
-            bottom: y + b,
-        };
-        let (line, count) = if b >= 60 && !center {
-            let mut metrics = TEXTMETRICW::default();
-            GetTextMetricsW(self.0, &mut metrics);
-            let line = metrics.tmHeight.max(1);
-            (line, (b / line).max(1))
+        let prev = SelectObject(dc, f);
+        let mut metrics = TEXTMETRICW::default();
+        let wraps = b >= 60 && !center;
+        if native || wraps {
+            GetTextMetricsW(dc, &mut metrics);
+        }
+        let rows = b / metrics.tmHeight.max(1);
+        // A single line is centred in the whole box.
+        let (line, count) = if wraps && rows > 1 {
+            (metrics.tmHeight, rows)
         } else {
             (b.max(1), 1)
         };
-        let flags = DT_NOPREFIX
-            | DT_END_ELLIPSIS
-            | DT_SINGLELINE
-            | DT_VCENTER
-            | if center { DT_CENTER } else { 0 };
+        if !native {
+            SetTextColor(dc, rgb(c));
+            SetBkMode(dc, 1);
+        }
+        let draw = |text: &str, top: i32| {
+            if native {
+                let height = metrics.tmHeight.max(1);
+                native::submit(fynvi_core::scene::Command::Text {
+                    rect: [x, top + (line - height) / 2, a, height],
+                    text: text.to_owned(),
+                    size,
+                    argb: 0xff000000 | c,
+                    bold,
+                    center,
+                    icon: false,
+                });
+                return;
+            }
+            let mut rect = RECT {
+                left: x,
+                top,
+                right: x + a,
+                bottom: top + line,
+            };
+            DrawTextW(
+                dc,
+                w(text).as_ptr(),
+                -1,
+                &mut rect,
+                DT_NOPREFIX
+                    | DT_END_ELLIPSIS
+                    | DT_SINGLELINE
+                    | DT_VCENTER
+                    | if center { DT_CENTER } else { 0 },
+            );
+        };
         if count < 2 {
-            DrawTextW(self.0, w(s).as_ptr(), -1, &mut rect, flags);
+            draw(s, y);
         } else {
             let words = s.split_whitespace().collect::<Vec<_>>();
             let mut start = 0;
@@ -344,7 +519,7 @@ impl Brush {
                         let candidate = w(&words[start..=end].join(" "));
                         let mut ext = SIZE::default();
                         GetTextExtentPoint32W(
-                            self.0,
+                            dc,
                             candidate.as_ptr(),
                             candidate.len() as i32 - 1,
                             &mut ext,
@@ -355,19 +530,14 @@ impl Brush {
                         end += 1;
                     }
                 }
-                rect.top = y + i * line;
-                rect.bottom = rect.top + line;
-                DrawTextW(
-                    self.0,
-                    w(&words[start..end].join(" ")).as_ptr(),
-                    -1,
-                    &mut rect,
-                    flags,
-                );
+                draw(&words[start..end].join(" "), y + i * line);
                 start = end;
             }
         }
-        SelectObject(self.0, prev);
+        SelectObject(dc, prev);
+        if state != 0 {
+            RestoreDC(dc, state);
+        }
     }
     pub unsafe fn logo(&self, x: i32, y: i32) {
         // Three separate strokes form a compact, cinematic F mark.
@@ -408,7 +578,39 @@ pub struct Image(
     std::cell::Cell<(HBITMAP, i32, i32, bool)>,
     Option<Logo>,
     std::cell::Cell<std::time::Instant>,
+    std::cell::Cell<u64>,
+    std::cell::Cell<Option<u32>>,
 );
+/// A new texture name for each picture, so a rescaled one is uploaded again.
+fn picture_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// Draw with GDI+ on a transparent picture, for the graphics device to blend.
+unsafe fn transparent(w: i32, h: i32, draw: impl FnOnce(*mut gp::GpGraphics)) -> Vec<u32> {
+    const PREMULTIPLIED: i32 = 0xe200b;
+    let mut pixels = vec![0u32; (w * h) as usize];
+    let (mut bitmap, mut g) = (null_mut(), null_mut());
+    if gp::GdipCreateBitmapFromScan0(
+        w,
+        h,
+        w * 4,
+        PREMULTIPLIED,
+        pixels.as_mut_ptr().cast(),
+        &mut bitmap,
+    ) == 0
+    {
+        if gp::GdipGetImageGraphicsContext(bitmap as _, &mut g) == 0 {
+            draw(g);
+            gp::GdipDeleteGraphics(g);
+        }
+        gp::GdipDisposeImage(bitmap as _);
+    }
+    pixels
+}
+// SAFETY: bitmaps, GDI+ images and memory streams belong to the process, not
+// to a thread, and an Image has one owner: the loader, then the interface.
+unsafe impl Send for Image {}
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
@@ -423,6 +625,9 @@ impl Drop for Image {
 impl Image {
     pub fn last_used(&self) -> std::time::Instant {
         self.5.get()
+    }
+    pub fn touch(&self) {
+        self.5.set(std::time::Instant::now());
     }
     pub fn pixel_bytes(&self) -> u64 {
         let (_, w, h, _) = self.3.get();
@@ -448,6 +653,8 @@ impl Image {
                         Default::default(),
                         Some(Logo(img, stream)),
                         std::cell::Cell::new(std::time::Instant::now()),
+                        picture_id().into(),
+                        Default::default(),
                     ));
                 }
                 gp::GdipCreateHBITMAPFromBitmap(img as _, &mut bitmap, 0xff171924);
@@ -465,6 +672,8 @@ impl Image {
                 Default::default(),
                 None,
                 std::cell::Cell::new(std::time::Instant::now()),
+                picture_id().into(),
+                Default::default(),
             ))
         }
     }
@@ -488,17 +697,190 @@ impl Image {
         DeleteDC(m);
         c
     }
+    /// How bright the lit parts of the left three quarters are, from 0 to 255.
+    /// A few bright specks don't count. Text there needs a darker backdrop.
+    pub unsafe fn glare(&self) -> u32 {
+        if let Some(known) = self.7.get() {
+            return known;
+        }
+        let m = CreateCompatibleDC(null_mut());
+        let prev = SelectObject(m, self.0);
+        let mut light = Vec::with_capacity(144);
+        for i in 0..12 {
+            for j in 0..12 {
+                let c = rgb(GetPixel(
+                    m,
+                    self.1 * 3 * (2 * i + 1) / 96,
+                    self.2 * (2 * j + 1) / 24,
+                ));
+                light.push(brightness(c));
+            }
+        }
+        SelectObject(m, prev);
+        DeleteDC(m);
+        light.sort_unstable();
+        let glare = light[136];
+        self.7.set(Some(glare));
+        glare
+    }
+    /// Scale to the drawn size ahead of the first paint, off the interface thread.
+    pub unsafe fn prepare(&self, (a, b, resume): (i32, i32, bool)) {
+        if self.4.is_some() || a <= 0 || b <= 0 {
+            return;
+        }
+        let size = (scale::px(a), scale::px(b), resume);
+        let screen = GetDC(null_mut());
+        let d = CreateCompatibleDC(screen);
+        self.scale(screen, d, size);
+        DeleteDC(d);
+        ReleaseDC(null_mut(), screen);
+    }
+    /// Replace the cached card bitmap, drawing through the spare context `d`.
+    /// The size is in pixels.
+    unsafe fn scale(&self, dc: HDC, d: HDC, (a, b, resume): (i32, i32, bool)) {
+        let old = self.3.get().0;
+        if !old.is_null() {
+            DeleteObject(old);
+        }
+        let cache = CreateCompatibleBitmap(dc, a, b);
+        self.3.set((cache, a, b, resume));
+        self.6.set(picture_id());
+        if cache.is_null() {
+            return;
+        }
+        let source = CreateCompatibleDC(dc);
+        let old = SelectObject(source, self.0);
+        let saved = SelectObject(d, cache);
+        let sw = self.1.min(self.2 * a / b);
+        let sh = self.2.min(self.1 * b / a);
+        SetStretchBltMode(d, HALFTONE);
+        SetBrushOrgEx(d, 0, 0, null_mut());
+        StretchBlt(
+            d,
+            0,
+            0,
+            a,
+            b,
+            source,
+            (self.1 - sw) / 2,
+            (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
+            sw,
+            sh,
+            SRCCOPY,
+        );
+        if resume {
+            let fade = b * 3 / 4;
+            Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
+            Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
+            // The title sits above the dense part of the fade.
+            let extra = veil(self.glare(), 105, 28, 0x050911) << 24 | 0x050911;
+            if extra >> 24 > 0 {
+                let top = b * 38 / 100;
+                Brush(d).wash([0, b / 8, a, top - b / 8], 0x00050911, extra, true);
+                Brush(d).wash([0, top, a, b - top], extra, extra, true);
+            }
+        }
+        SelectObject(source, old);
+        DeleteDC(source);
+        SelectObject(d, saved);
+    }
     pub unsafe fn show(&self, dc: HDC, r: Box4) {
         self.show_card(dc, r, false)
     }
     pub unsafe fn show_card(&self, dc: HDC, r: Box4, resume: bool) {
         self.show_card_alpha(dc, r, resume, 255);
     }
+    /// The scaled card bitmap's pixels, top row first.
+    unsafe fn scaled_pixels(&self) -> Vec<u32> {
+        let (cache, w, h, _) = self.3.get();
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut info = BITMAPINFO::default();
+        let head = &mut info.bmiHeader;
+        head.biSize = 40;
+        head.biWidth = w;
+        head.biHeight = -h;
+        head.biPlanes = 1;
+        head.biBitCount = 32;
+        let dc = CardDc::acquire(null_mut());
+        GetDIBits(
+            dc.0,
+            cache,
+            0,
+            h as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        pixels
+    }
+    unsafe fn show_native(&self, [x, y, a, b]: Box4, resume: bool, alpha: u8) {
+        if a <= 0 || b <= 0 || !native::visible([x, y, a, b]) {
+            return;
+        }
+        self.touch();
+        let (_, w, h, shaded) = self.3.get();
+        if let Some(logo) = &self.4 {
+            let aw = a.min(self.1 * b / self.2).max(1);
+            let bh = b.min(self.2 * a / self.1).max(1);
+            let (pw, ph) = (scale::px(aw), scale::px(bh));
+            if (w, h) != (pw, ph) {
+                self.3.set((null_mut(), pw, ph, false));
+                self.6.set(picture_id());
+            }
+            native::image(
+                [x, y + (b - bh) / 2, aw, bh],
+                0.,
+                1.,
+                (self.6.get(), (pw, ph), false),
+                || {
+                    transparent(pw, ph, |g| {
+                        gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
+                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, pw, ph);
+                    })
+                },
+            );
+            return;
+        }
+        let near =
+            (w - scale::px(a)).abs() <= 12 && (h - scale::px(b)).abs() <= 12 && shaded == resume;
+        if self.3.get().0.is_null() || !near {
+            self.prepare((a, b, resume));
+        }
+        let (cache, w, h, _) = self.3.get();
+        if cache.is_null() {
+            return;
+        }
+        native::image(
+            [x, y, a, b],
+            style::CARD_CORNER as f32 / 2.,
+            alpha as f32 / 255.,
+            (self.6.get(), (w, h), true),
+            || self.scaled_pixels(),
+        );
+    }
     pub unsafe fn show_card_alpha(&self, dc: HDC, [x, y, a, b]: Box4, resume: bool, alpha: u8) {
+        if dc.is_null() {
+            self.show_native([x, y, a, b], resume, alpha);
+            return;
+        }
+        // The cached picture has one value for each pixel, so place it in pixels.
+        let s = scale::of(dc);
+        let r = [x, y, a, b].map(|v| (v as f32 * s).round() as i32);
+        let corner = (style::CARD_CORNER as f32 * s).round() as i32;
+        scale::in_pixels(dc, || self.show_pixels(dc, r, resume, alpha, corner))
+    }
+    unsafe fn show_pixels(
+        &self,
+        dc: HDC,
+        [x, y, a, b]: Box4,
+        resume: bool,
+        alpha: u8,
+        corner: i32,
+    ) {
         if !visible(dc, [x, y, a, b]) {
             return;
         }
-        self.5.set(std::time::Instant::now());
+        self.touch();
         if let Some(logo) = &self.4 {
             let mut g = null_mut();
             let aw = a.min(self.1 * b / self.2).max(1);
@@ -519,14 +901,7 @@ impl Image {
             // Preserve the high-quality cache and avoid allocating an image for every drag step.
             let saved = SaveDC(dc);
             let prev = SelectObject(d, self.0);
-            let clip = CreateRoundRectRgn(
-                x,
-                y,
-                x + a + 1,
-                y + b + 1,
-                style::CARD_CORNER,
-                style::CARD_CORNER,
-            );
+            let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
             ExtSelectClipRgn(dc, clip, RGN_AND);
             let sw = self.1.min(self.2 * a / b);
             let sh = self.2.min(self.1 * b / a);
@@ -539,7 +914,7 @@ impl Image {
                 b,
                 d,
                 (self.1 - sw) / 2,
-                (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+                (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
                 sw,
                 sh,
                 SRCCOPY,
@@ -549,57 +924,18 @@ impl Image {
             SelectObject(d, prev);
             return;
         }
-        let (mut cache, w, h, shaded) = self.3.get();
-        let near =
-            !cache.is_null() && (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
-        if cache.is_null() || (!near && (w != a || h != b || shaded != resume)) {
-            if !cache.is_null() {
-                DeleteObject(cache);
-            }
-            cache = CreateCompatibleBitmap(dc, a, b);
-            self.3.set((cache, a, b, resume));
-            if cache.is_null() {
-                return;
-            }
-            let source = CreateCompatibleDC(dc);
-            let old = SelectObject(source, self.0);
-            let saved = SelectObject(d, cache);
-            let sw = self.1.min(self.2 * a / b);
-            let sh = self.2.min(self.1 * b / a);
-            SetStretchBltMode(d, HALFTONE);
-            SetBrushOrgEx(d, 0, 0, null_mut());
-            StretchBlt(
-                d,
-                0,
-                0,
-                a,
-                b,
-                source,
-                (self.1 - sw) / 2,
-                (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
-                sw,
-                sh,
-                SRCCOPY,
-            );
-            if resume {
-                let fade = b * 3 / 4;
-                Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
-                Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
-            }
-            SelectObject(source, old);
-            DeleteDC(source);
-            SelectObject(d, saved);
+        let (_, w, h, shaded) = self.3.get();
+        let near = (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
+        if self.3.get().0.is_null() || !near {
+            self.scale(dc, d, (a, b, resume));
+        }
+        let cache = self.3.get().0;
+        if cache.is_null() {
+            return;
         }
         let prev = SelectObject(d, cache);
         let state = SaveDC(dc);
-        let clip = CreateRoundRectRgn(
-            x,
-            y,
-            x + a + 1,
-            y + b + 1,
-            style::CARD_CORNER,
-            style::CARD_CORNER,
-        );
+        let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
         ExtSelectClipRgn(dc, clip, RGN_AND);
         let (_, cw, ch, _) = self.3.get();
         if alpha == 255 && cw == a && ch == b {
@@ -697,24 +1033,143 @@ impl Image {
             Default::default(),
             None,
             std::cell::Cell::new(std::time::Instant::now()),
+            picture_id().into(),
+            Default::default(),
         )
     }
 }
+/// Icons drawn as strokes, centred on a point.
+unsafe fn draw_icon(g: *mut gp::GpGraphics, (x, y): (i32, i32), code: u32, size: i32, color: u32) {
+    let mut p = null_mut();
+    let mut brush = null_mut();
+    gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
+    gp::GdipTranslateWorldTransform(g, x as f32, y as f32, gp::MatrixOrderAppend);
+    let s = size as f32 / 20.;
+    gp::GdipCreatePen1(0xff000000 | color, (s * 2.).max(1.5), gp::UnitPixel, &mut p);
+    gp::GdipCreateSolidFill(0xff000000 | color, &mut brush);
+    gp::GdipSetPenLineCap197819(p, gp::LineCapRound, gp::LineCapRound, 0);
+    gp::GdipSetPenLineJoin(p, gp::LineJoinRound);
+    let line = |x: f32, y: f32, u: f32, v: f32| {
+        gp::GdipDrawLine(g, p, x * s, y * s, u * s, v * s);
+    };
+    let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
+        gp::GdipDrawArc(
+            g,
+            p,
+            (x - r) * s,
+            (y - r) * s,
+            2. * r * s,
+            2. * r * s,
+            start,
+            sweep,
+        );
+    };
+    let dot = |x: f32, y: f32, r: f32| {
+        gp::GdipFillEllipse(
+            g,
+            brush as _,
+            (x - r) * s,
+            (y - r) * s,
+            r * 2. * s,
+            r * 2. * s,
+        );
+    };
+    match code {
+        0xe768 | 0xe735 => {
+            let mut pts = [gp::PointF { X: 0., Y: 0. }; 10];
+            let n = if code == 0xe768 { 3 } else { 10 };
+            for (i, pt) in pts.iter_mut().take(n).enumerate() {
+                let angle = i as f32 * std::f32::consts::TAU / n as f32
+                    - if n == 10 {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    };
+                let r = if n == 3 {
+                    9.
+                } else if i % 2 == 0 {
+                    10.
+                } else {
+                    4.6
+                };
+                pt.X = (r * angle.cos() - if n == 3 { 1. } else { 0. }) * s;
+                pt.Y = r * angle.sin() * s;
+            }
+            gp::GdipFillPolygon2(g, brush as _, pts.as_ptr(), n as i32);
+            if n == 3 {
+                gp::GdipDrawPolygon(g, p, pts.as_ptr(), 3);
+            }
+        }
+        0xe721 => {
+            arc(-2., -2., 7., 0., 360.);
+            line(3., 3., 9., 9.);
+        }
+        0xe73e => {
+            line(-8., 0., -3., 5.);
+            line(-3., 5., 8., -6.);
+        }
+        0xe946 => {
+            arc(0., 0., 9., 0., 360.);
+            dot(0., -4., 1.35);
+            line(0., 0., 0., 5.);
+        }
+        0xe8fd => {
+            for y in [-6., 0., 6.] {
+                dot(-8., y, 1.2);
+                line(-4., y, 9., y);
+            }
+        }
+        0xe774 => {
+            arc(0., 0., 9., 0., 360.);
+            line(-4., 4., -1., -1.);
+            line(-1., -1., 4., -4.);
+            line(4., -4., 1., 1.);
+            line(1., 1., -4., 4.);
+        }
+        0xe713 => {
+            arc(0., 0., 7., 0., 360.);
+            arc(0., 0., 2.6, 0., 360.);
+            for i in 0..8 {
+                let (x, y) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                line(x * 7., y * 7., x * 10., y * 10.);
+            }
+        }
+        0xe72c => {
+            arc(0., 0., 8., -42., 303.);
+            line(6., -5., 6., -10.);
+            line(6., -5., 1., -5.);
+        }
+        0xe71a => {
+            gp::GdipFillRectangle(g, brush as _, -7. * s, -7. * s, 14. * s, 14. * s);
+        }
+        0xe8bd => {
+            for x in [-8., -4., 0., 4., 8.] {
+                let h = if x == 0. { 9. } else { 5. };
+                line(x, -h, x, h);
+            }
+        }
+        _ => {
+            let dir = if matches!(code, 0xe72a | 0xe76c) {
+                1.
+            } else {
+                -1.
+            };
+            let arrow = matches!(code, 0xe72a | 0xe72b);
+            let t = if arrow { 9. } else { 3. };
+            if arrow {
+                line(-dir * 9., 0., dir * 9., 0.);
+            }
+            for y in [-7., 7.] {
+                line(dir * (t - 7.), y, dir * t, 0.);
+            }
+        }
+    }
+    gp::GdipDeletePen(p);
+    gp::GdipDeleteBrush(brush as _);
+}
 impl Brush {
     pub unsafe fn glyph(&self, [x, y, a, b]: Box4, code: u32, size: i32, color: u32) {
-        if self.0.is_null() {
-            native::submit(fynvi_core::scene::Command::Text {
-                rect: [x, y, a, b],
-                text: char::from_u32(code).unwrap_or('?').to_string(),
-                size,
-                argb: 0xff000000 | color,
-                bold: false,
-                center: true,
-                icon: true,
-            });
-            return;
-        }
-        if matches!(
+        let drawn = matches!(
             code,
             0xe768
                 | 0xe76b
@@ -731,140 +1186,43 @@ impl Brush {
                 | 0xe71a
                 | 0xe735
                 | 0xe8bd
-        ) {
+        );
+        if self.0.is_null() && drawn && native::compatible() {
+            // The same strokes as the processor path, kept as a small picture.
+            let half = size / 2 + 4;
+            let side = 2 * half;
+            let wide = scale::px(size);
+            let key = 1 << 63 | (wide as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
+            native::image(
+                [x + a / 2 - half, y + b / 2 - half, side, side],
+                0.,
+                1.,
+                (key, (scale::px(side), scale::px(side)), false),
+                || {
+                    let (side, half) = (scale::px(side), scale::px(half));
+                    transparent(side, side, |g| {
+                        draw_icon(g, (half, half), code, wide, color)
+                    })
+                },
+            );
+            return;
+        }
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::Text {
+                rect: [x, y, a, b],
+                text: char::from_u32(code).unwrap_or('?').to_string(),
+                size,
+                argb: 0xff000000 | color,
+                bold: false,
+                center: true,
+                icon: true,
+            });
+            return;
+        }
+        if drawn {
             let mut g = null_mut();
-            let mut p = null_mut();
-            let mut brush = null_mut();
             if gp::GdipCreateFromHDC(self.0, &mut g) == 0 {
-                gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
-                gp::GdipTranslateWorldTransform(
-                    g,
-                    (x + a / 2) as f32,
-                    (y + b / 2) as f32,
-                    gp::MatrixOrderAppend,
-                );
-                let s = size as f32 / 20.;
-                gp::GdipCreatePen1(0xff000000 | color, (s * 2.).max(1.5), gp::UnitPixel, &mut p);
-                gp::GdipCreateSolidFill(0xff000000 | color, &mut brush);
-                gp::GdipSetPenLineCap197819(p, gp::LineCapRound, gp::LineCapRound, 0);
-                gp::GdipSetPenLineJoin(p, gp::LineJoinRound);
-                let line = |x: f32, y: f32, u: f32, v: f32| {
-                    gp::GdipDrawLine(g, p, x * s, y * s, u * s, v * s);
-                };
-                let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
-                    gp::GdipDrawArc(
-                        g,
-                        p,
-                        (x - r) * s,
-                        (y - r) * s,
-                        2. * r * s,
-                        2. * r * s,
-                        start,
-                        sweep,
-                    );
-                };
-                let dot = |x: f32, y: f32, r: f32| {
-                    gp::GdipFillEllipse(
-                        g,
-                        brush as _,
-                        (x - r) * s,
-                        (y - r) * s,
-                        r * 2. * s,
-                        r * 2. * s,
-                    );
-                };
-                match code {
-                    0xe768 | 0xe735 => {
-                        let mut pts = [gp::PointF { X: 0., Y: 0. }; 10];
-                        let n = if code == 0xe768 { 3 } else { 10 };
-                        for (i, pt) in pts.iter_mut().take(n).enumerate() {
-                            let angle = i as f32 * std::f32::consts::TAU / n as f32
-                                - if n == 10 {
-                                    std::f32::consts::FRAC_PI_2
-                                } else {
-                                    0.
-                                };
-                            let r = if n == 3 {
-                                9.
-                            } else if i % 2 == 0 {
-                                10.
-                            } else {
-                                4.6
-                            };
-                            pt.X = (r * angle.cos() - if n == 3 { 1. } else { 0. }) * s;
-                            pt.Y = r * angle.sin() * s;
-                        }
-                        gp::GdipFillPolygon2(g, brush as _, pts.as_ptr(), n as i32);
-                        if n == 3 {
-                            gp::GdipDrawPolygon(g, p, pts.as_ptr(), 3);
-                        }
-                    }
-                    0xe721 => {
-                        arc(-2., -2., 7., 0., 360.);
-                        line(3., 3., 9., 9.);
-                    }
-                    0xe73e => {
-                        line(-8., 0., -3., 5.);
-                        line(-3., 5., 8., -6.);
-                    }
-                    0xe946 => {
-                        arc(0., 0., 9., 0., 360.);
-                        dot(0., -4., 1.35);
-                        line(0., 0., 0., 5.);
-                    }
-                    0xe8fd => {
-                        for y in [-6., 0., 6.] {
-                            dot(-8., y, 1.2);
-                            line(-4., y, 9., y);
-                        }
-                    }
-                    0xe774 => {
-                        arc(0., 0., 9., 0., 360.);
-                        line(-4., 4., -1., -1.);
-                        line(-1., -1., 4., -4.);
-                        line(4., -4., 1., 1.);
-                        line(1., 1., -4., 4.);
-                    }
-                    0xe713 => {
-                        arc(0., 0., 7., 0., 360.);
-                        arc(0., 0., 2.6, 0., 360.);
-                        for i in 0..8 {
-                            let (x, y) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                            line(x * 7., y * 7., x * 10., y * 10.);
-                        }
-                    }
-                    0xe72c => {
-                        arc(0., 0., 8., -42., 303.);
-                        line(6., -5., 6., -10.);
-                        line(6., -5., 1., -5.);
-                    }
-                    0xe71a => {
-                        gp::GdipFillRectangle(g, brush as _, -7. * s, -7. * s, 14. * s, 14. * s);
-                    }
-                    0xe8bd => {
-                        for x in [-8., -4., 0., 4., 8.] {
-                            let h = if x == 0. { 9. } else { 5. };
-                            line(x, -h, x, h);
-                        }
-                    }
-                    _ => {
-                        let dir = if matches!(code, 0xe72a | 0xe76c) {
-                            1.
-                        } else {
-                            -1.
-                        };
-                        let arrow = matches!(code, 0xe72a | 0xe72b);
-                        let t = if arrow { 9. } else { 3. };
-                        if arrow {
-                            line(-dir * 9., 0., dir * 9., 0.);
-                        }
-                        for y in [-7., 7.] {
-                            line(dir * (t - 7.), y, dir * t, 0.);
-                        }
-                    }
-                }
-                gp::GdipDeletePen(p);
-                gp::GdipDeleteBrush(brush as _);
+                draw_icon(g, (x + a / 2, y + b / 2), code, size, color);
                 gp::GdipDeleteGraphics(g);
                 return;
             }
@@ -911,6 +1269,7 @@ impl Brush {
                 from,
                 to,
                 vertical,
+                round: None,
             });
             return;
         }

@@ -275,6 +275,7 @@ impl Web {
             self.controller = Some(controller);
             self.rect = [0; 4]
         }
+        let rect = rect.map(scale::px);
         if rect != self.rect {
             self.rect = rect;
             if let Some(c) = &self.controller {

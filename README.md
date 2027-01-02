@@ -27,7 +27,7 @@ Fynvi (formerly Luma) brings a responsive, cinematic library and an integrated d
 - Five themes, a responsive settings hub, reduced motion, monitor-aware high-refresh scrolling, GPU presentation where supported, optional Seerr integration and Discord Rich Presence.
 - Live server playback activity with playback method and progress, plus embedded Jellyfin administration for administrators.
 
-![Fynvi floating playback console with seek, volume and subtitle controls](docs/player.png)
+![A film playing in Fynvi with the floating playback console](docs/player.png)
 
 Screenshots use fictional demonstration data and original placeholder artwork. No films, television episodes or recordings are distributed.
 
@@ -46,9 +46,11 @@ The installer is not Authenticode-signed, so Windows may show a publisher or rep
 
 ## Reliability and privacy
 
+Fynvi 4.5 draws library grids and title pages with Direct2D where supported, loads only the artwork on screen, reconnects playback after a dropped stream and recovers damaged settings. It follows Windows display scaling and can be used from the keyboard throughout browsing. An optional preview channel offers betas. See the [changelog](CHANGELOG.md) for the full list.
+
 Fynvi 4.3 refines the library typography, episode details, filter popovers, compact playback console and settings layout. 4.3.1 introduces three consistent materials: Optical Glass for floating controls, Frosted Surface for popovers, and Matte Surface for text-heavy content. 4.4 restores quieter 4.2-inspired controls while retaining frosted and matte surfaces, removes the CPU optical refraction pass, retries missing artwork and distinguishes failed library requests from empty results. The 4.2 foundation adds bounded networking, atomic profile writes and independently verified publisher signatures for in-app updates.
 
-Version 2.3 adds cancellable navigation, expired-session recovery, connection testing, bracketed IPv6 support, keyboard focus navigation and bounded playback reporting. Bare server names default to HTTPS; use explicit HTTP for a trusted local server. The optional Windows proxy setting applies to Jellyfin API requests. Playback uses its own network engine. Diagnostic logs are local, allowlisted and exported only on request. Full screen-reader support remains planned.
+Version 2.3 adds cancellable navigation, expired-session recovery, connection testing, bracketed IPv6 support, keyboard focus navigation and bounded playback reporting. Bare server names default to HTTPS; use explicit HTTP for a trusted local server. The optional Windows proxy setting applies to Jellyfin API requests. Playback uses its own network engine. Diagnostic logs are local, allowlisted and exported only on request. Screen reader support covers the browsing screens, menus and Settings; the player's controls are not covered yet.
 
 ## Building from source
 
