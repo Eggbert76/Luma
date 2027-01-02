@@ -9,6 +9,7 @@ dependencies = [
  "fynvi-core",
  "serde_json",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

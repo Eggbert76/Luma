@@ -42,7 +42,7 @@ unsafe fn blur(d: &Brush, [x, y, w, h]: Box4, corner: i32) -> bool {
         let Cache { small, source, .. } = &mut *cache;
         let surface = small.get_or_insert_with(|| window::Surface::new(d.0));
         let (sw, sh) = ((w / 6).max(4), (h / 6).max(4));
-        if !surface.reserve(d.0, sw, sh) {
+        if !surface.reserve_pixels(d.0, sw, sh) {
             return false;
         }
         SetStretchBltMode(surface.dc, HALFTONE);
@@ -68,7 +68,7 @@ unsafe fn blur(d: &Brush, [x, y, w, h]: Box4, corner: i32) -> bool {
         if saved == 0 {
             return false;
         }
-        let clip = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, corner, corner);
+        let clip = scale::round_region(d.0, [x, y, w, h], corner);
         let mut ok = false;
         if !clip.is_null() {
             if ExtSelectClipRgn(d.0, clip, RGN_AND) != 0 {

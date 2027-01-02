@@ -10,14 +10,63 @@ pub const LOOKS: [(&str, u32, u32, u32, u32); 5] = [
     ("Midnight", 0x060c19, 0x142239, 0x8ed3ff, 0x607bff),
     ("Sakura", 0x120a14, 0x2e1b2c, 0xffaaca, 0xc08aff),
 ];
-thread_local! {static LOOK:Cell<usize>=const{Cell::new(1)};static REDUCE:Cell<bool>=const{Cell::new(false)};static OPAQUE:Cell<bool>=const{Cell::new(false)};}
+thread_local! {static LOOK:Cell<usize>=const{Cell::new(1)};static REDUCE:Cell<bool>=const{Cell::new(false)};static OPAQUE:Cell<bool>=const{Cell::new(false)};static CONTRAST:Cell<bool>=const{Cell::new(false)};}
 pub fn opaque() -> bool {
-    OPAQUE.get()
+    OPAQUE.get() || CONTRAST.get()
 }
 pub const GLASS_CORNER: i32 = 30;
 pub use crate::glass::{frosted, frosted_sheet, matte, matte_canvas, optical};
 pub fn reduced() -> bool {
     REDUCE.get()
+}
+/// Windows' own animation, transparency and high contrast settings.
+unsafe fn windows_choices() -> [bool; 3] {
+    use windows_sys::Win32::System::Registry::*;
+    if cfg!(test) {
+        return [true, true, false];
+    }
+    let mut animate = 1i32;
+    SystemParametersInfoW(0x1042, 0, (&mut animate as *mut i32).cast(), 0);
+    // HIGHCONTRASTW: size, flags, scheme name.
+    let mut contrast: (u32, u32, *mut u16) = (16, 0, null_mut());
+    SystemParametersInfoW(
+        0x42,
+        16,
+        (&mut contrast as *mut (u32, u32, *mut u16)).cast(),
+        0,
+    );
+    let (mut transparent, mut size) = (1u32, 4u32);
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        w(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+        w("EnableTransparency").as_ptr(),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut transparent as *mut u32).cast(),
+        &mut size,
+    );
+    [animate != 0, transparent != 0, contrast.1 & 1 != 0]
+}
+/// Quiet text, which high contrast makes brighter.
+pub fn ink(c: u32) -> u32 {
+    if c == DIM && CONTRAST.get() {
+        0xe4e8f2
+    } else {
+        c
+    }
+}
+#[test]
+fn settings_override_windows_choices() {
+    apply(&json!({}));
+    assert!(!reduced() && !opaque());
+    apply(&json!({"reduce":true,"opaque":true}));
+    assert!(reduced() && opaque());
+    apply(&json!({"reduce":false,"opaque":false}));
+    assert!(!reduced() && !opaque());
+    CONTRAST.set(true);
+    assert!(opaque() && ink(DIM) != DIM && tone(TRACK) != TRACK && ink(FG) == FG);
+    apply(&json!({}));
+    assert_eq!(ink(DIM), DIM);
 }
 pub fn apply(v: &Value) {
     let i = v["theme"].as_u64().unwrap_or(match num(v, "colour") {
@@ -28,9 +77,15 @@ pub fn apply(v: &Value) {
     }) as usize
         % 5;
     LOOK.set(i);
-    REDUCE.set(v["reduce"] == true);
-    OPAQUE.set(v["opaque"] == true);
+    // Windows decides until the same choice is made in Fynvi's settings.
+    let [animate, transparent, contrast] = unsafe { windows_choices() };
+    REDUCE.set(v["reduce"].as_bool().unwrap_or(!animate));
+    OPAQUE.set(v["opaque"].as_bool().unwrap_or(!transparent));
+    CONTRAST.set(contrast);
     set_accent(v["colour"].as_u64().unwrap_or(0) as usize);
+}
+pub fn look() -> usize {
+    LOOK.get()
 }
 pub fn palette() -> (&'static str, u32, u32, u32, u32) {
     LOOKS[LOOK.get()]
@@ -39,6 +94,7 @@ pub fn tone(c: u32) -> u32 {
     let p = palette();
     match c {
         BG => p.1,
+        TRACK if CONTRAST.get() => 0xb4bccd,
         PANEL | 0x202937 | 0x10151e | 0x10151f => p.2,
         _ => c,
     }
@@ -256,9 +312,9 @@ pub const SUB_LANGS: [(&str, &str); 7] = [
 pub fn subtitle_language(v: &Value) -> (&'static str, &'static str) {
     SUB_LANGS[num(v, "subtitle_language").rem_euclid(SUB_LANGS.len() as i64) as usize]
 }
+pub const HOME_ORDERS: [&str; 3] = ["Resume first", "Episodes first", "Recently added first"];
 pub fn home_order_name(v: &Value) -> &'static str {
-    ["Resume first", "Episodes first", "Recently added first"]
-        [num(v, "home_order").rem_euclid(3) as usize]
+    HOME_ORDERS[num(v, "home_order").rem_euclid(3) as usize]
 }
 pub fn home_row(label: &str, config: &Value) -> (bool, i32) {
     let group = match label {

@@ -553,7 +553,7 @@ unsafe fn run(
     let destroy = func!("terminate_destroy", unsafe extern "C" fn(Ptr));
     let h = create();
     if h.is_null() {
-        return Err("Unable to start mpv".into());
+        return Err("The video player could not start. Reinstalling Fynvi may fix this.".into());
     }
     struct Guard(Ptr, unsafe extern "C" fn(Ptr));
     impl Drop for Guard {
@@ -755,7 +755,7 @@ unsafe fn run(
         );
     }
     if init(h) < 0 {
-        return Err("Could not initialise mpv".into());
+        return Err("The video player could not start. Reinstalling Fynvi may fix this.".into());
     }
     struct Awake<'a>(&'a deck::Wake);
     impl Drop for Awake<'_> {

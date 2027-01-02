@@ -14,6 +14,10 @@ pub fn accent() -> u32 {
     [0x68ead1, 0xb69bff, 0x7dcaff, 0xffb981, 0xff92b8, 0xe1e4ed][COLOUR.get()]
 }
 pub const PANEL: u32 = 0x191f2a;
+/// Scrollbars, progress tracks and field outlines: at least 3:1 on every theme.
+pub const TRACK: u32 = 0x6b7488;
+/// Text that reports a problem.
+pub const ALERT: u32 = 0xffb491;
 pub type Box4 = [i32; 4];
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -30,13 +34,24 @@ pub(crate) fn text_weight(size: i32, bold: bool) -> i32 {
         600
     }
 }
+/// Away from 100%, text has room for the real semibold. At 100%, Windows
+/// thickens the regular weight by one pixel, which is what 4.4 looks like.
+pub(crate) fn real_semibold() -> bool {
+    scale::factor() != 1.
+}
 pub unsafe fn font(size: i32, bold: bool) -> HFONT {
+    let weight = text_weight(size, bold);
+    let family = if weight == 600 && real_semibold() {
+        "Segoe UI Semibold"
+    } else {
+        "Segoe UI"
+    };
     CreateFontW(
         -size,
         0,
         0,
         0,
-        text_weight(size, bold),
+        weight,
         0,
         0,
         0,
@@ -45,10 +60,10 @@ pub unsafe fn font(size: i32, bold: bool) -> HFONT {
         0,
         5,
         0,
-        w("Segoe UI").as_ptr(),
+        w(family).as_ptr(),
     )
 }
-struct FontCache(std::collections::HashMap<(i32, bool), HFONT>);
+struct FontCache(std::collections::HashMap<(i32, bool, bool), HFONT>);
 impl Drop for FontCache {
     fn drop(&mut self) {
         unsafe {
@@ -62,12 +77,13 @@ thread_local! { static LABEL_FONTS: std::cell::RefCell<FontCache> = std::cell::R
 unsafe fn label_font(size: i32, bold: bool) -> HFONT {
     LABEL_FONTS.with(|cache| {
         let mut c = cache.borrow_mut();
-        if c.0.len() >= 96 && !c.0.contains_key(&(size, bold)) {
+        let key = (size, bold, real_semibold());
+        if c.0.len() >= 96 && !c.0.contains_key(&key) {
             for (_, f) in c.0.drain() {
                 DeleteObject(f);
             }
         }
-        *c.0.entry((size, bold)).or_insert_with(|| font(size, bold))
+        *c.0.entry(key).or_insert_with(|| font(size, bold))
     })
 }
 fn visible(dc: HDC, [x, y, w, h]: Box4) -> bool {
@@ -122,8 +138,94 @@ impl CardDc {
         })
     }
 }
+/// Brightness of a colour from 0 to 255, weighted roughly as the eye sees it.
+pub fn brightness(c: u32) -> u32 {
+    ((c >> 16 & 255) * 2 + (c >> 8 & 255) * 5 + (c & 255)) / 8
+}
+/// Opacity of an extra layer of `tint` that brings artwork as bright as `glare`
+/// down to `target`, when `covered` percent of it is hidden already. Zero for
+/// artwork that is dark enough.
+pub fn veil(glare: u32, target: u32, covered: u32, tint: u32) -> u32 {
+    let tint = brightness(tint).min(target - 1);
+    if glare <= target {
+        return 0;
+    }
+    // The share of the artwork that may still show through both layers.
+    let share = 255 * (target - tint) / (glare - tint);
+    255u32.saturating_sub(share * 100 / (100 - covered))
+}
+#[test]
+fn veil_only_covers_bright_artwork() {
+    assert_eq!(veil(90, 96, 0, 0), 0);
+    assert_eq!(veil(120, 96, 25, 0), 0);
+    assert!(veil(255, 96, 25, 0) > veil(180, 96, 25, 0));
+    for tint in [0u32, 0x303030] {
+        let a = veil(255, 96, 0, tint);
+        let shown = (255 * (255 - a) + brightness(tint) * a) / 255;
+        assert!((93..=97).contains(&shown), "{shown}");
+    }
+}
+/// Relative luminance, as WCAG contrast uses it.
+pub fn luminance(c: u32) -> f32 {
+    let f = |shift: u32| {
+        let v = (c >> shift & 255) as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
+}
 pub struct Brush(pub HDC);
 impl Brush {
+    /// Outline drawn just inside `rect`, following its rounded corners.
+    pub unsafe fn ring(&self, [x, y, w, h]: Box4, argb: u32, corner: i32, width: i32) {
+        if w <= width || h <= width {
+            return;
+        }
+        let radius = corner.clamp(0, w.min(h)) as f32 / 2.;
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::Ring {
+                rect: [x, y, w, h],
+                argb,
+                radius,
+                width,
+            });
+            return;
+        }
+        let (mut g, mut path, mut pen) = (null_mut(), null_mut(), null_mut());
+        if gp::GdipCreateFromHDC(self.0, &mut g) != 0 {
+            return;
+        }
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
+        gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf);
+        let half = width as f32 / 2.;
+        let c = (2. * (radius - half)).max(1.);
+        let (x, y) = (x as f32 + half, y as f32 + half);
+        let (w, h) = ((w - width) as f32, (h - width) as f32);
+        if gp::GdipCreatePath(gp::FillModeWinding, &mut path) == 0
+            && gp::GdipCreatePen1(argb, width as f32, gp::UnitPixel, &mut pen) == 0
+        {
+            for (ax, ay, start) in [
+                (x, y, 180.),
+                (x + w - c, y, 270.),
+                (x + w - c, y + h - c, 0.),
+                (x, y + h - c, 90.),
+            ] {
+                gp::GdipAddPathArc(path, ax, ay, c, c, start, 90.);
+            }
+            gp::GdipClosePathFigure(path);
+            gp::GdipDrawPath(g, pen, path);
+        }
+        if !pen.is_null() {
+            gp::GdipDeletePen(pen);
+        }
+        if !path.is_null() {
+            gp::GdipDeletePath(path);
+        }
+        gp::GdipDeleteGraphics(g);
+    }
     // Only migrated screens receive a native brush. Legacy paths continue to
     // use a valid memory DC, including player overlays and bitmap artwork.
     pub fn native() -> Self {
@@ -149,11 +251,7 @@ impl Brush {
             return 0;
         }
         let saved = SaveDC(self.0);
-        let region = if corner >= w.min(h) {
-            CreateEllipticRgn(x, y, x + w, y + h)
-        } else {
-            CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, corner, corner)
-        };
+        let region = scale::round_region(self.0, [x, y, w, h], corner);
         SelectClipRgn(self.0, region);
         DeleteObject(region);
         saved
@@ -282,6 +380,23 @@ impl Brush {
             first = end;
         }
     }
+    /// The lines that `text` needs at this width; its own line breaks stay.
+    pub unsafe fn lines(&self, text: &str, size: i32, width: i32) -> Vec<String> {
+        let mut lines = vec![];
+        for part in text.trim().lines() {
+            let mut line = String::new();
+            for word in part.split_whitespace() {
+                let next = format!("{line}{}{word}", if line.is_empty() { "" } else { " " });
+                if !line.is_empty() && self.label_width(&next, size, false) > width {
+                    lines.push(std::mem::replace(&mut line, word.to_owned()));
+                } else {
+                    line = next;
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
     pub unsafe fn label_width(&self, text: &str, size: i32, bold: bool) -> i32 {
         let dc = if self.0.is_null() {
             GetDC(null_mut())
@@ -290,6 +405,9 @@ impl Brush {
         };
         if dc.is_null() {
             return text.chars().count() as i32 * size / 2;
+        }
+        if self.0.is_null() {
+            scale::prepare(dc);
         }
         let old = SelectObject(dc, label_font(size, bold));
         let text = w(text);
@@ -310,6 +428,7 @@ impl Brush {
         bold: bool,
         center: bool,
     ) {
+        let c = style::ink(c);
         if self.0.is_null() && !native::compatible() {
             native::submit(fynvi_core::scene::Command::Text {
                 rect: [x, y, a, b],
@@ -329,6 +448,10 @@ impl Brush {
         // Direct2D gets the same lines at the same height, measured with GDI.
         let measure = native.then(|| CardDc::acquire(null_mut()));
         let dc = measure.as_ref().map_or(self.0, |d| d.0);
+        let state = measure.as_ref().map_or(0, |_| SaveDC(dc));
+        if state != 0 {
+            scale::prepare(dc);
+        }
         let f = label_font(size, bold);
         let prev = SelectObject(dc, f);
         let mut metrics = TEXTMETRICW::default();
@@ -412,6 +535,9 @@ impl Brush {
             }
         }
         SelectObject(dc, prev);
+        if state != 0 {
+            RestoreDC(dc, state);
+        }
     }
     pub unsafe fn logo(&self, x: i32, y: i32) {
         // Three separate strokes form a compact, cinematic F mark.
@@ -453,6 +579,7 @@ pub struct Image(
     Option<Logo>,
     std::cell::Cell<std::time::Instant>,
     std::cell::Cell<u64>,
+    std::cell::Cell<Option<u32>>,
 );
 /// A new texture name for each picture, so a rescaled one is uploaded again.
 fn picture_id() -> u64 {
@@ -527,6 +654,7 @@ impl Image {
                         Some(Logo(img, stream)),
                         std::cell::Cell::new(std::time::Instant::now()),
                         picture_id().into(),
+                        Default::default(),
                     ));
                 }
                 gp::GdipCreateHBITMAPFromBitmap(img as _, &mut bitmap, 0xff171924);
@@ -545,6 +673,7 @@ impl Image {
                 None,
                 std::cell::Cell::new(std::time::Instant::now()),
                 picture_id().into(),
+                Default::default(),
             ))
         }
     }
@@ -568,11 +697,38 @@ impl Image {
         DeleteDC(m);
         c
     }
+    /// How bright the lit parts of the left three quarters are, from 0 to 255.
+    /// A few bright specks don't count. Text there needs a darker backdrop.
+    pub unsafe fn glare(&self) -> u32 {
+        if let Some(known) = self.7.get() {
+            return known;
+        }
+        let m = CreateCompatibleDC(null_mut());
+        let prev = SelectObject(m, self.0);
+        let mut light = Vec::with_capacity(144);
+        for i in 0..12 {
+            for j in 0..12 {
+                let c = rgb(GetPixel(
+                    m,
+                    self.1 * 3 * (2 * i + 1) / 96,
+                    self.2 * (2 * j + 1) / 24,
+                ));
+                light.push(brightness(c));
+            }
+        }
+        SelectObject(m, prev);
+        DeleteDC(m);
+        light.sort_unstable();
+        let glare = light[136];
+        self.7.set(Some(glare));
+        glare
+    }
     /// Scale to the drawn size ahead of the first paint, off the interface thread.
-    pub unsafe fn prepare(&self, size: (i32, i32, bool)) {
-        if self.4.is_some() || size.0 <= 0 || size.1 <= 0 {
+    pub unsafe fn prepare(&self, (a, b, resume): (i32, i32, bool)) {
+        if self.4.is_some() || a <= 0 || b <= 0 {
             return;
         }
+        let size = (scale::px(a), scale::px(b), resume);
         let screen = GetDC(null_mut());
         let d = CreateCompatibleDC(screen);
         self.scale(screen, d, size);
@@ -580,6 +736,7 @@ impl Image {
         ReleaseDC(null_mut(), screen);
     }
     /// Replace the cached card bitmap, drawing through the spare context `d`.
+    /// The size is in pixels.
     unsafe fn scale(&self, dc: HDC, d: HDC, (a, b, resume): (i32, i32, bool)) {
         let old = self.3.get().0;
         if !old.is_null() {
@@ -606,7 +763,7 @@ impl Image {
             b,
             source,
             (self.1 - sw) / 2,
-            (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+            (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
             sw,
             sh,
             SRCCOPY,
@@ -615,6 +772,13 @@ impl Image {
             let fade = b * 3 / 4;
             Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
             Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
+            // The title sits above the dense part of the fade.
+            let extra = veil(self.glare(), 105, 28, 0x050911) << 24 | 0x050911;
+            if extra >> 24 > 0 {
+                let top = b * 38 / 100;
+                Brush(d).wash([0, b / 8, a, top - b / 8], 0x00050911, extra, true);
+                Brush(d).wash([0, top, a, b - top], extra, extra, true);
+            }
         }
         SelectObject(source, old);
         DeleteDC(source);
@@ -658,25 +822,27 @@ impl Image {
         if let Some(logo) = &self.4 {
             let aw = a.min(self.1 * b / self.2).max(1);
             let bh = b.min(self.2 * a / self.1).max(1);
-            if (w, h) != (aw, bh) {
-                self.3.set((null_mut(), aw, bh, false));
+            let (pw, ph) = (scale::px(aw), scale::px(bh));
+            if (w, h) != (pw, ph) {
+                self.3.set((null_mut(), pw, ph, false));
                 self.6.set(picture_id());
             }
             native::image(
                 [x, y + (b - bh) / 2, aw, bh],
                 0.,
                 1.,
-                (self.6.get(), (aw, bh), false),
+                (self.6.get(), (pw, ph), false),
                 || {
-                    transparent(aw, bh, |g| {
+                    transparent(pw, ph, |g| {
                         gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
-                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, aw, bh);
+                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, pw, ph);
                     })
                 },
             );
             return;
         }
-        let near = (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
+        let near =
+            (w - scale::px(a)).abs() <= 12 && (h - scale::px(b)).abs() <= 12 && shaded == resume;
         if self.3.get().0.is_null() || !near {
             self.prepare((a, b, resume));
         }
@@ -697,6 +863,20 @@ impl Image {
             self.show_native([x, y, a, b], resume, alpha);
             return;
         }
+        // The cached picture has one value for each pixel, so place it in pixels.
+        let s = scale::of(dc);
+        let r = [x, y, a, b].map(|v| (v as f32 * s).round() as i32);
+        let corner = (style::CARD_CORNER as f32 * s).round() as i32;
+        scale::in_pixels(dc, || self.show_pixels(dc, r, resume, alpha, corner))
+    }
+    unsafe fn show_pixels(
+        &self,
+        dc: HDC,
+        [x, y, a, b]: Box4,
+        resume: bool,
+        alpha: u8,
+        corner: i32,
+    ) {
         if !visible(dc, [x, y, a, b]) {
             return;
         }
@@ -721,14 +901,7 @@ impl Image {
             // Preserve the high-quality cache and avoid allocating an image for every drag step.
             let saved = SaveDC(dc);
             let prev = SelectObject(d, self.0);
-            let clip = CreateRoundRectRgn(
-                x,
-                y,
-                x + a + 1,
-                y + b + 1,
-                style::CARD_CORNER,
-                style::CARD_CORNER,
-            );
+            let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
             ExtSelectClipRgn(dc, clip, RGN_AND);
             let sw = self.1.min(self.2 * a / b);
             let sh = self.2.min(self.1 * b / a);
@@ -741,7 +914,7 @@ impl Image {
                 b,
                 d,
                 (self.1 - sw) / 2,
-                (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+                (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
                 sw,
                 sh,
                 SRCCOPY,
@@ -762,14 +935,7 @@ impl Image {
         }
         let prev = SelectObject(d, cache);
         let state = SaveDC(dc);
-        let clip = CreateRoundRectRgn(
-            x,
-            y,
-            x + a + 1,
-            y + b + 1,
-            style::CARD_CORNER,
-            style::CARD_CORNER,
-        );
+        let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
         ExtSelectClipRgn(dc, clip, RGN_AND);
         let (_, cw, ch, _) = self.3.get();
         if alpha == 255 && cw == a && ch == b {
@@ -868,6 +1034,7 @@ impl Image {
             None,
             std::cell::Cell::new(std::time::Instant::now()),
             picture_id().into(),
+            Default::default(),
         )
     }
 }
@@ -1024,15 +1191,17 @@ impl Brush {
             // The same strokes as the processor path, kept as a small picture.
             let half = size / 2 + 4;
             let side = 2 * half;
-            let key = 1 << 63 | (size as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
+            let wide = scale::px(size);
+            let key = 1 << 63 | (wide as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
             native::image(
                 [x + a / 2 - half, y + b / 2 - half, side, side],
                 0.,
                 1.,
-                (key, (side, side), false),
+                (key, (scale::px(side), scale::px(side)), false),
                 || {
+                    let (side, half) = (scale::px(side), scale::px(half));
                     transparent(side, side, |g| {
-                        draw_icon(g, (half, half), code, size, color)
+                        draw_icon(g, (half, half), code, wide, color)
                     })
                 },
             );
