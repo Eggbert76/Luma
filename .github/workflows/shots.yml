@@ -1,0 +1,51 @@
+# Temporary: takes the website screenshots on real Windows. Removed before review.
+name: Website screenshots
+on:
+  push:
+    branches: [claude/project-thread-2gwvz9]
+    paths: [".github/shots/**", ".github/workflows/shots.yml"]
+permissions:
+  contents: write
+jobs:
+  shots:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Draw artwork and clips
+        working-directory: .github/shots
+        run: |
+          mkdir -p art vid fonts
+          npm init -y >/dev/null && npm i playwright-core @fontsource/{bebas-neue,cormorant-garamond,josefin-sans,abril-fatface,poiret-one,oswald} >/dev/null
+          for f in bebas-neue:400 cormorant-garamond:600 josefin-sans:600 abril-fatface:400 poiret-one:400 oswald:600; do n=${f%:*}; cp node_modules/@fontsource/$n/files/$n-latin-${f#*:}-normal.woff2 fonts/$n.woff2; done
+          node art.js
+          n=0; for g in 1100x619+700+250 1000x563+0+380 760x428+900+330 1300x731+620+60 900x506+380+420 1500x844+300+120 820x461+1080+380 1920x1080+0+0; do n=$((n+1)); magick art/orchard-backdrop.jpg -crop $g +repage -resize '960x540!' -modulate 100,100,$((100-(n%4)*9)) -quality 90 art/orchard-ep$n.jpg; done
+          pip install -q imageio-ffmpeg pillow
+          ff=$(python -c 'import imageio_ffmpeg as f;print(f.get_ffmpeg_exe().replace(chr(92),"/"))')
+          for b in art/*-backdrop.jpg; do n=$(basename $b -backdrop.jpg); "$ff" -loglevel error -y -loop 1 -framerate 10 -i $b -t 40 -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -movflags +faststart vid/$n.mp4; done
+          "$ff" -loglevel error -y -loop 1 -framerate 1 -i art/saltglass-backdrop.jpg -t 6660 -c:v libx264 -preset ultrafast -tune stillimage -crf 20 -pix_fmt yuv420p -g 10 -movflags +faststart vid/film.mp4
+      - name: Install the public 4.4.0 release
+        shell: powershell
+        run: |
+          $d = 'https://github.com/Eggbert76/Fynvi-Jellyfin/releases/download/v4.4.0'
+          curl.exe -sSLO "$d/Fynvi-4.4.0-Setup.exe"; curl.exe -sSLO "$d/Fynvi-4.4.0-SHA256.txt"
+          $hash = (Get-FileHash Fynvi-4.4.0-Setup.exe).Hash
+          if ((Get-Content Fynvi-4.4.0-SHA256.txt -Raw) -notmatch $hash) { throw 'Checksum mismatch' }
+          $p = Start-Process .\Fynvi-4.4.0-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($p.ExitCode) { throw "Setup $($p.ExitCode)" }
+          Get-Process Fynvi -ErrorAction SilentlyContinue | Stop-Process
+      - name: Take screenshots
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Start-Process python -ArgumentList '-u','.github\shots\server.py' -RedirectStandardOutput server.log -RedirectStandardError server.err
+          Start-Sleep 3
+          python .github\shots\shoot.py 'C:\Program Files\Fynvi\Fynvi.exe' docs\shots
+          if ($LASTEXITCODE) { Get-Content server.err -Tail 20; exit 1 }
+      - name: Commit them to this branch
+        run: |
+          git config user.name github-actions; git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add docs/shots && git commit -m "Website screenshots from Fynvi 4.4.0" && git push
