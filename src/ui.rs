@@ -146,6 +146,12 @@ pub struct HeroCache {
     hits: Vec<(Box4, Act)>,
     previous: Option<(window::Surface, std::time::Instant)>,
 }
+/// A title page's artwork and gradients, composed once in window coordinates.
+pub struct TitleBackdrop {
+    pub(crate) surface: window::Surface,
+    // Artwork key, whether it is loaded, hue, theme base and geometry.
+    key: (String, bool, u32, u32, [i32; 6]),
+}
 pub struct Ui {
     pub activity: activity::Activity,
     pub quick: bool,
@@ -153,6 +159,7 @@ pub struct Ui {
     pub hub: hub::Hub,
     pub reels: Vec<(String, String)>,
     pub hero_cache: Option<HeroCache>,
+    pub title_backdrop: Option<TitleBackdrop>,
     pub scroll_clock: Option<std::time::Instant>,
     pub(crate) scroll_motion: ScrollMotion,
     pub web_home: Option<web::Web>,
@@ -1709,6 +1716,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
     pub unsafe fn render(&mut self, d: &Brush, width: i32, height: i32) {
         self.hits.clear();
         self.art_retry_visible = None;
+        if self.detail.is_none() {
+            self.title_backdrop = None;
+        }
         if let Some(t) = self.hub.fx.startup {
             style::splash(d, width, height, t);
             return;
@@ -3408,86 +3418,95 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         d.glyph(r, code, 17, if hot { accent() } else { FG });
         self.hits.push((r, act));
     }
-    unsafe fn hero(&mut self, d: &Brush, [x, y, a, b]: Box4, v: &Value, below: i32) {
-        let series = txt(v, "Type") == "Series";
-        let ep = txt(v, "Type") == "Episode";
-        let big = a > 1700 && b > 490;
-        let inset = margin(a);
-        let ph = if a >= 1080 && !ep {
-            (b * 67 / 100).min(a / 5).min(470)
-        } else {
-            0
+    unsafe fn show_title_backdrop(
+        &mut self,
+        d: &Brush,
+        r: Box4,
+        below: i32,
+        art: String,
+        hue: u32,
+    ) {
+        let image = self.art.get(&art).and_then(Option::as_ref);
+        if let Some(image) = image {
+            // A cached frame still uses this artwork, so trim_art must keep it.
+            image.touch();
+        }
+        let loaded = image.is_some();
+        // Fades change every frame, and resizing draws a low-quality stretch.
+        if self.art_fades.contains_key(&art) || RESIZING.get() {
+            self.draw_title_backdrop(d, r, below, art, hue);
+            return;
+        }
+        let [x, y, a, b] = r;
+        let top = if style::opaque() { y } else { 0 };
+        let height = y + b + below;
+        let key = (
+            art.clone(),
+            loaded,
+            hue,
+            style::palette().1,
+            [x, y, a, b, below, top],
+        );
+        let cache = match self.title_backdrop.take() {
+            Some(cache) if cache.key == key => {
+                // Drawing requests missing artwork; a cached frame must too.
+                self.request_art(art);
+                cache
+            }
+            old => {
+                let mut surface = old.map_or_else(|| window::Surface::new(d.0), |c| c.surface);
+                if !surface.reserve(d.0, x + a, height) {
+                    self.draw_title_backdrop(d, r, below, art, hue);
+                    return;
+                }
+                self.draw_title_backdrop(&Brush(surface.dc), r, below, art, hue);
+                TitleBackdrop { surface, key }
+            }
         };
-        let pw = ph * 2 / 3;
-        let left = x + inset + if ph > 0 { pw + inset } else { 0 };
-        let width = (a * if ep { 58 } else { 49 } / 100)
-            .clamp(380, 1020)
-            .min(a - left - inset);
-        let img = a;
-        let edge = x + a - img;
+        BitBlt(
+            d.0,
+            x,
+            top,
+            a,
+            height - top,
+            cache.surface.dc,
+            x,
+            top,
+            SRCCOPY,
+        );
+        self.title_backdrop = Some(cache);
+    }
+    unsafe fn draw_title_backdrop(
+        &mut self,
+        d: &Brush,
+        [x, y, a, b]: Box4,
+        below: i32,
+        key: String,
+        hue: u32,
+    ) {
         let base_colour = style::palette().1;
         // Extend only the art behind navigation, keeping text below the controls.
         let top_edge = if style::opaque() { y } else { 0 };
         let art_h = b + y - top_edge;
+        let color = style::mix(base_colour, hue, 34);
+        let shore = style::mix(base_colour, hue, 32);
         d.panel([x, top_edge, a, art_h], base_colour, 0);
-        let rect = [edge - 16, top_edge, img + 32, art_h];
-
-        let key = if v["BackdropImageTags"][0].is_string() {
-            hub::image_path(
-                v,
-                "Backdrop/0",
-                &format!("maxWidth={}&quality=90", if a > 1920 { 3840 } else { 1920 }),
-            )
-        } else if ep && v["SeriesId"].is_string() && v["ImageTags"]["Primary"].is_null() {
-            hub::tagged_image(
-                txt(v, "SeriesId"),
-                "Backdrop/0",
-                "maxWidth=1920&quality=90",
-                v["ParentBackdropImageTags"][0].as_str(),
-            )
-        } else {
-            hub::image_path(v, "Primary", "maxWidth=1280&quality=90")
-        };
+        let rect = [x - 16, top_edge, a + 32, art_h];
         if !matches!(self.art.get(&key), Some(Some(_))) {
             self.sky.show(d.0, rect);
         }
-        let mut hue = base_colour;
-        if self.hub.enabled("ambient") && !style::opaque() {
-            let poster = hub::image_path(v, "Primary", "maxWidth=400&quality=88");
-            let online = if self.hub.enabled("online_posters") {
-                hub::online_key(&poster)
-            } else {
-                poster.clone()
-            };
-            for source in [&online, &poster, &key] {
-                if let Some(Some(image)) = self.art.get(source) {
-                    hue = *self
-                        .hub
-                        .fx
-                        .glows
-                        .entry(source.clone())
-                        .or_insert_with(|| image.hue(d.0));
-                    break;
-                }
-            }
-        }
-        if hue != base_colour && self.hub.enabled("dynamic_accent") {
-            ART_ACCENT.set(Some(style::mix(hue, FG, 52)));
-        }
-        let color = style::mix(base_colour, hue, 34);
-        let shore = style::mix(base_colour, hue, 32);
         self.image(d, rect, key);
         let saved = SaveDC(d.0);
         let clip = CreateRectRgn(x, top_edge, x + a, y + b);
         SelectClipRgn(d.0, clip);
         d.wash(
-            [edge, top_edge, img * 86 / 100, art_h],
+            [x, top_edge, a * 86 / 100, art_h],
             0xff000000 | color,
             color,
             false,
         );
         d.wash(
-            [edge, top_edge, img * 70 / 100, art_h],
+            [x, top_edge, a * 70 / 100, art_h],
             0xf8000000 | color,
             color,
             false,
@@ -3511,6 +3530,63 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             0xff000000 | base_colour,
             true,
         );
+    }
+    unsafe fn hero(&mut self, d: &Brush, [x, y, a, b]: Box4, v: &Value, below: i32) {
+        let series = txt(v, "Type") == "Series";
+        let ep = txt(v, "Type") == "Episode";
+        let big = a > 1700 && b > 490;
+        let inset = margin(a);
+        let ph = if a >= 1080 && !ep {
+            (b * 67 / 100).min(a / 5).min(470)
+        } else {
+            0
+        };
+        let pw = ph * 2 / 3;
+        let left = x + inset + if ph > 0 { pw + inset } else { 0 };
+        let width = (a * if ep { 58 } else { 49 } / 100)
+            .clamp(380, 1020)
+            .min(a - left - inset);
+        let base_colour = style::palette().1;
+        let key = if v["BackdropImageTags"][0].is_string() {
+            hub::image_path(
+                v,
+                "Backdrop/0",
+                &format!("maxWidth={}&quality=90", if a > 1920 { 3840 } else { 1920 }),
+            )
+        } else if ep && v["SeriesId"].is_string() && v["ImageTags"]["Primary"].is_null() {
+            hub::tagged_image(
+                txt(v, "SeriesId"),
+                "Backdrop/0",
+                "maxWidth=1920&quality=90",
+                v["ParentBackdropImageTags"][0].as_str(),
+            )
+        } else {
+            hub::image_path(v, "Primary", "maxWidth=1280&quality=90")
+        };
+        let mut hue = base_colour;
+        if self.hub.enabled("ambient") && !style::opaque() {
+            let poster = hub::image_path(v, "Primary", "maxWidth=400&quality=88");
+            let online = if self.hub.enabled("online_posters") {
+                hub::online_key(&poster)
+            } else {
+                poster.clone()
+            };
+            for source in [&online, &poster, &key] {
+                if let Some(Some(image)) = self.art.get(source) {
+                    hue = *self
+                        .hub
+                        .fx
+                        .glows
+                        .entry(source.clone())
+                        .or_insert_with(|| image.hue(d.0));
+                    break;
+                }
+            }
+        }
+        if hue != base_colour && self.hub.enabled("dynamic_accent") {
+            ART_ACCENT.set(Some(style::mix(hue, FG, 52)));
+        }
+        self.show_title_backdrop(d, [x, y, a, b], below, key, hue);
         if ph > 0 {
             let px = x + inset;
             let lift = self
