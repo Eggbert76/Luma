@@ -424,6 +424,9 @@ impl Image {
     pub fn last_used(&self) -> std::time::Instant {
         self.5.get()
     }
+    pub fn touch(&self) {
+        self.5.set(std::time::Instant::now());
+    }
     pub fn pixel_bytes(&self) -> u64 {
         let (_, w, h, _) = self.3.get();
         4 * (self.1 as u64 * self.2 as u64 + w as u64 * h as u64)
@@ -498,7 +501,7 @@ impl Image {
         if !visible(dc, [x, y, a, b]) {
             return;
         }
-        self.5.set(std::time::Instant::now());
+        self.touch();
         if let Some(logo) = &self.4 {
             let mut g = null_mut();
             let aw = a.min(self.1 * b / self.2).max(1);

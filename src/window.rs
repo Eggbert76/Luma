@@ -300,6 +300,7 @@ pub unsafe fn launch() {
         hub: Default::default(),
         reels: Vec::new(),
         hero_cache: None,
+        title_backdrop: None,
         scroll_clock: None,
         scroll_motion: Default::default(),
         prefs: session::prefs(),
