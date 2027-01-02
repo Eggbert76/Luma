@@ -243,6 +243,74 @@ fn progress_mailbox_stalled_worker() {
     release_tx.send(()).unwrap();
     worker.join().unwrap();
 }
+/// Where a stream was cut off, and the choices to carry into the next one.
+struct Lost {
+    pos: i64,
+    near_end: bool,
+    method: String,
+    settings: Settings,
+}
+type Settings = Vec<(&'static str, String)>;
+fn keep(settings: &mut Settings, name: &'static str, value: String) {
+    settings.retain(|(n, _)| *n != name);
+    settings.push((name, value));
+}
+/// A stream that stops well before its stated length was cut off, not finished.
+fn cut_short(pos: i64, length: i64) -> bool {
+    length > 0 && length - pos > (length / 20).clamp(10_000_000, 300_000_000)
+}
+/// Where a seek command will land, so a drop during the seek resumes there.
+fn seek_target(command: &str, from: i64, length: i64) -> Option<i64> {
+    let mut words = command.strip_prefix("seek ")?.split_whitespace();
+    let amount = words.next()?.parse::<f64>().ok()?;
+    let to = match words.next() {
+        Some("absolute") => amount * 1e7,
+        Some("absolute-percent") => amount / 100. * length as f64,
+        _ => from as f64 + amount * 1e7,
+    } as i64;
+    Some(if length > 0 {
+        to.clamp(0, length)
+    } else {
+        to.max(0)
+    })
+}
+#[test]
+fn engine_seek_and_end_rules() {
+    let (minute, film) = (600_000_000, 120 * 600_000_000);
+    assert!(cut_short(minute, film) && cut_short(film - minute, film));
+    assert!(!cut_short(film - 200_000_000, film) && !cut_short(minute, 0));
+    assert_eq!(seek_target("seek 10", minute, film), Some(700_000_000));
+    assert_eq!(seek_target("seek -90", minute, film), Some(0));
+    assert_eq!(
+        seek_target("seek 12 absolute", minute, film),
+        Some(120_000_000)
+    );
+    assert_eq!(
+        seek_target("seek 100.0000 absolute-percent", 0, film),
+        Some(film)
+    );
+    assert_eq!(seek_target("set volume 10", 0, film), None);
+}
+fn cancelled(port: Option<&deck::Port>) -> bool {
+    port.is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::Acquire))
+}
+/// Run a network call without making Close wait for a silent server.
+fn unless_closed<T: Send + 'static>(
+    port: Option<&deck::Port>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    while !cancelled(port) {
+        match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            result => return result.ok(),
+        }
+    }
+    None
+}
 pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<()> {
     if !runtime::has_playback() {
         return Err(
@@ -250,19 +318,68 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
         );
     }
     let _playing = progress_sync::begin(&api, txt(&item, "Id"));
-    let id = enc(txt(&item, "Id"));
+    let mut start = start;
+    let mut lost: Option<Lost> = None;
+    let mut failures = 0;
+    loop {
+        match stream(&api, &item, start, port.as_ref(), lost.as_ref()) {
+            Ok(None) => return Ok(()),
+            Ok(Some(next)) => {
+                if lost.is_some() && (next.pos - start).abs() < 20_000_000 {
+                    // It stops at the same place again. Close to the end, the
+                    // stated length was wrong and this is the real end.
+                    if let (Some(p), true) = (&port, next.near_end) {
+                        let _ = p.updates.send(Msg::Ended);
+                    }
+                    if next.near_end {
+                        return Ok(());
+                    }
+                    failures += 1;
+                } else {
+                    failures = 0;
+                }
+                start = next.pos;
+                lost = Some(next);
+            }
+            Err(e) if lost.is_none() || api.is_expired() => return Err(e),
+            Err(_) => failures += 1,
+        }
+        if failures > 5 {
+            return Err(
+                "The connection was lost. Check your server and network, then resume.".into(),
+            );
+        }
+        if let Some(p) = &port {
+            let _ = p.updates.send(Msg::Reconnecting);
+        }
+        let wait = std::time::Duration::from_secs([0, 1, 2, 4, 8, 15][failures]);
+        let since = std::time::Instant::now();
+        while since.elapsed() < wait && !cancelled(port.as_ref()) {
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if cancelled(port.as_ref()) {
+            return Ok(());
+        }
+    }
+}
+/// Play one stream, trying each delivery method until one opens.
+fn stream(
+    api: &Api,
+    item: &Value,
+    start: i64,
+    port: Option<&deck::Port>,
+    resume: Option<&Lost>,
+) -> Res<Option<Lost>> {
+    let id = enc(txt(item, "Id"));
     let mut last = "No playable media source".to_owned();
     let mut previous = String::new();
     for (direct, remux) in [(true, true), (false, true), (false, false)] {
-        if port
-            .as_ref()
-            .is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::Acquire))
-        {
-            return Ok(());
-        }
-        let media = match playback_info(&api, &id, start, direct, remux) {
-            Ok(media) => media,
-            Err(e) => {
+        let (a, i) = (api.clone(), id.clone());
+        let media = match unless_closed(port, move || playback_info(&a, &i, start, direct, remux)) {
+            None => return Ok(None),
+            Some(Ok(media)) => media,
+            Some(Err(e)) if resume.is_some() => return Err(e),
+            Some(Err(e)) => {
                 last = e;
                 continue;
             }
@@ -273,7 +390,7 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
         previous = media.url.clone();
         let reports = std::sync::Arc::new(Reports::default());
         let worker = reports.clone();
-        let notify = port.as_ref().map(|p| p.updates.clone());
+        let notify = port.map(|p| p.updates.clone());
         let (a, i, s, session, method) = (
             api.clone(),
             id.clone(),
@@ -326,17 +443,18 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
                 &media.url,
                 &api.auth(),
                 start,
-                port.as_ref(),
+                port,
                 None,
                 method,
+                resume,
                 |a, p, b| {
                     if a.is_empty() {
                         loaded.set(true);
                     }
                     if a == "/Stopped" {
                         progress_sync::save(
-                            &api,
-                            json!({"ItemId":txt(&item,"Id"),"MediaSourceId":media.source,"PlaySessionId":media.session,"PositionTicks":p,"IsPaused":b,"PlayMethod":method,"CanSeek":true}),
+                            api,
+                            json!({"ItemId":txt(item,"Id"),"MediaSourceId":media.source,"PlaySessionId":media.session,"PositionTicks":p,"IsPaused":b,"PlayMethod":method,"CanSeek":true}),
                             ack.load(std::sync::atomic::Ordering::Acquire),
                         );
                     }
@@ -366,13 +484,14 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
             });
         }
         match result {
-            Ok(()) => return Ok(()),
+            Ok(end) => return Ok(end),
             Err(e) if loaded.get() => return Err(e),
             Err(e) => last = e,
         }
     }
     Err(last)
 }
+#[allow(clippy::too_many_arguments)]
 unsafe fn run(
     url: &str,
     auth: &str,
@@ -380,8 +499,9 @@ unsafe fn run(
     port: Option<&deck::Port>,
     preview: Option<preview::Job>,
     method: &str,
+    resume: Option<&Lost>,
     report: impl Fn(&'static str, i64, bool),
-) -> Res<()> {
+) -> Res<Option<Lost>> {
     let mut dll = null_mut();
     for path in runtime::paths("libmpv-2.dll") {
         dll = LoadLibraryExW(
@@ -558,7 +678,7 @@ unsafe fn run(
         if loaded && !job.sent.load(std::sync::atomic::Ordering::Relaxed) && !job.stopped() {
             return Err("Preview decoder did not produce a frame".into());
         }
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(p) = &port {
@@ -621,11 +741,35 @@ unsafe fn run(
             }
         }
     }
+    // Track numbers only carry over when the server sends the same kind of stream.
+    let same_tracks = resume.is_some_and(|r| r.method == method);
+    let mut settings = resume.map_or(vec![], |r| r.settings.clone());
+    if !same_tracks {
+        settings.retain(|(name, _)| !matches!(*name, "aid" | "sid"));
+    }
+    for (name, value) in &settings {
+        let _ = set(
+            h,
+            CString::new(*name).unwrap().as_ptr(),
+            CString::new(value.as_str()).unwrap().as_ptr(),
+        );
+    }
     if init(h) < 0 {
         return Err("Could not initialise mpv".into());
     }
+    struct Awake<'a>(&'a deck::Wake);
+    impl Drop for Awake<'_> {
+        fn drop(&mut self) {
+            self.0.set(None);
+        }
+    }
+    let wakeup = func!("wakeup", unsafe extern "C" fn(Ptr));
+    let _awake = port.map(|p| {
+        p.wake.set(Some((h as usize, wakeup)));
+        Awake(&p.wake)
+    });
     if url.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let url = CString::new(url).map_err(|_| "Invalid stream address")?;
     if command(h, [c"loadfile".as_ptr(), url.as_ptr(), null()].as_ptr()) < 0 {
@@ -636,6 +780,8 @@ unsafe fn run(
     let mut last = std::time::Instant::now();
     let mut paused = 0i32;
     let mut error = false;
+    let mut short = false;
+    let mut sought = None;
     let mut sent = -1;
     let mut length = 0f64;
     let mut mixer = None;
@@ -643,12 +789,13 @@ unsafe fn run(
     let mut last_stats = -1;
     let opening = std::time::Instant::now();
     loop {
+        let mut acted = false;
         if let Some(p) = &port {
             if p.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 if loaded {
                     report("/Stopped", pos, paused != 0);
                 }
-                return Ok(());
+                return Ok(None);
             }
             while let Ok(cmd) = p.commands.try_recv() {
                 if cmd == "stats" {
@@ -666,7 +813,18 @@ unsafe fn run(
                     if loaded {
                         report("/Stopped", pos, paused != 0)
                     }
-                    return Ok(());
+                    return Ok(None);
+                }
+                acted = true;
+                if let Some(speed) = cmd.strip_prefix("set speed ") {
+                    keep(&mut settings, "speed", speed.into());
+                }
+                if let Some(delay) = cmd.strip_prefix("set sub-delay ") {
+                    keep(&mut settings, "sub-delay", delay.into());
+                }
+                if loaded {
+                    sought =
+                        seek_target(&cmd, sought.unwrap_or(pos), (length * 1e7) as i64).or(sought);
                 }
                 let parts: Vec<_> = cmd
                     .split_whitespace()
@@ -676,9 +834,13 @@ unsafe fn run(
                 command(h, args.as_ptr());
             }
         }
-        let e = &*wait(h, 0.075);
+        // Show the result of a command straight away.
+        let e = &*wait(h, if acted { 0. } else { 0.075 });
         if !loaded && opening.elapsed().as_secs() >= 45 {
             break;
+        }
+        if e.id == 21 {
+            sought = None; // The seek has landed.
         }
         if e.id == 8 {
             loaded = true;
@@ -711,13 +873,14 @@ unsafe fn run(
                     if matches!(kind.as_str(), "audio" | "sub") {
                         if let Ok(id) = val("id").parse::<i64>() {
                             if kind == "audio"
+                                && !same_tracks
                                 && !p.audio_language.is_empty()
                                 && audio_id.is_none()
                                 && val("lang").eq_ignore_ascii_case(&p.audio_language)
                             {
                                 audio_id = Some(id);
                             }
-                            if kind == "sub" && p.subtitles {
+                            if kind == "sub" && p.subtitles && !same_tracks {
                                 let lang = val("lang");
                                 let wanted = &p.subtitle_language;
                                 let matches = wanted.is_empty()
@@ -776,7 +939,8 @@ unsafe fn run(
             if e.id == 7 && !e.data.is_null() {
                 let reason = *(e.data as *const i32);
                 error = reason == 4;
-                if reason == 0 {
+                short = reason == 0 && cut_short(sought.unwrap_or(pos), (length * 1e7) as i64);
+                if reason == 0 && !short {
                     if let Some(p) = &port {
                         let _ = p.updates.send(Msg::Ended);
                     }
@@ -854,18 +1018,48 @@ unsafe fn run(
             }
         }
     }
+    let pos = if short || error {
+        sought.unwrap_or(pos)
+    } else {
+        pos
+    };
     if loaded {
         report("/Stopped", pos, paused != 0)
     }
-    if !loaded || error {
-        Err("Playback failed. Check server permissions and file compatibility.".into())
-    } else {
-        Ok(())
+    if !loaded {
+        return Err("Playback failed. Check server permissions and file compatibility.".into());
     }
+    if !(short || error) {
+        return Ok(None);
+    }
+    if let Some((level, mute, aid, sid)) = mixer {
+        let track = |id: i64| if id > 0 { id.to_string() } else { "no".into() };
+        keep(&mut settings, "volume", level.to_string());
+        keep(
+            &mut settings,
+            "mute",
+            if mute != 0 { "yes" } else { "no" }.into(),
+        );
+        keep(&mut settings, "aid", track(aid));
+        keep(&mut settings, "sid", track(sid));
+    }
+    keep(
+        &mut settings,
+        "pause",
+        if paused != 0 { "yes" } else { "no" }.into(),
+    );
+    Ok(Some(Lost {
+        pos,
+        near_end: length > 0. && pos as f64 >= length * 9e6,
+        method: method.into(),
+        settings,
+    }))
 }
 #[test]
 fn player_load() {
-    unsafe { run("", "test", 0, None, None, "DirectPlay", |_, _, _| {}).unwrap() }
+    unsafe {
+        run("", "test", 0, None, None, "DirectPlay", None, |_, _, _| {}).unwrap();
+    }
 }
 pub fn preview(url: &str, auth: &str, job: preview::Job) -> Res<()> {
     let first = unsafe {
@@ -876,9 +1070,11 @@ pub fn preview(url: &str, auth: &str, job: preview::Job) -> Res<()> {
             None,
             Some(job.clone()),
             "Preview",
+            None,
             |_, _, _| {},
         )
-    };
+    }
+    .map(|_| ());
     if first
         .as_ref()
         .is_err_and(|e| e == "Preview decoder did not produce a frame")
@@ -886,7 +1082,19 @@ pub fn preview(url: &str, auth: &str, job: preview::Job) -> Res<()> {
     {
         let mut retry = job;
         retry.software = true;
-        return unsafe { run(url, auth, 0, None, Some(retry), "Preview", |_, _, _| {}) };
+        return unsafe {
+            run(
+                url,
+                auth,
+                0,
+                None,
+                Some(retry),
+                "Preview",
+                None,
+                |_, _, _| {},
+            )
+        }
+        .map(|_| ());
     }
     first
 }
