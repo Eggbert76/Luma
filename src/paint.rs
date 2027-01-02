@@ -336,9 +336,10 @@ impl Brush {
         if native || wraps {
             GetTextMetricsW(dc, &mut metrics);
         }
-        let (line, count) = if wraps {
-            let line = metrics.tmHeight.max(1);
-            (line, (b / line).max(1))
+        let rows = b / metrics.tmHeight.max(1);
+        // A single line is centred in the whole box.
+        let (line, count) = if wraps && rows > 1 {
+            (metrics.tmHeight, rows)
         } else {
             (b.max(1), 1)
         };
