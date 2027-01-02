@@ -650,7 +650,8 @@ unsafe fn rail(d: &Brush, x: i32, y: i32, w: i32, p: f64, hot: bool) {
         d.panel([x, y - h / 2, fill, h], accent(), h);
     }
     if hot {
-        d.panel([x + fill - 10, y - 10, 20, 20], 0x223641, 20);
+        let halo = style::mix(style::palette().2, accent(), 20);
+        d.panel([x + fill - 10, y - 10, 20, 20], halo, 20);
     }
     let r = if hot { 7 } else { 5 };
     d.panel(
@@ -683,6 +684,8 @@ impl Deck {
         let m = (self.pointer.0 - x, self.pointer.1 - y);
         d.panel([0, 0, a, b], style::palette().1, 0);
         style::frosted_sheet(&d, [1, 1, a - 2, b - 2], style::GLASS_CORNER);
+        let (_, page, sheet, ..) = style::palette();
+        let lit = style::mix(sheet, FG, 12);
         let half = (a - 60) / 3;
         for (i, name) in ["Audio", "Subtitles", "Tools"].iter().enumerate() {
             let active = if self.console.tools {
@@ -692,7 +695,7 @@ impl Deck {
             };
             let r = [12 + i as i32 * half, 12, half - 4, 38];
             if active || inside(r, m) {
-                d.panel(r, if active { accent() } else { 0x252e40 }, 36)
+                d.panel(r, if active { accent() } else { lit }, 36)
             }
             d.label(
                 r,
@@ -713,7 +716,7 @@ impl Deck {
                 DIM
             },
         );
-        d.panel([16, 60, a - 32, 1], 0x2b3241, 0);
+        d.panel([16, 60, a - 32, 1], style::mix(sheet, FG, 12), 0);
         if choices.is_empty() {
             d.label(
                 [10, 64, a - 20, rh],
@@ -739,7 +742,7 @@ impl Deck {
                 inside(r, m)
             };
             if hot || selected {
-                d.panel(r, if hot { 0x252e40 } else { 0x1b2331 }, 15)
+                d.panel(r, if hot { lit } else { style::mix(sheet, FG, 6) }, 15)
             }
             let cy = top + rh / 2;
             if self.console.tools {
@@ -761,12 +764,8 @@ impl Deck {
                 d.panel([22, cy - 11, 22, 22], accent(), 22);
                 d.glyph([22, cy - 11, 22, 22], 0xe73e, 13, BG);
             } else {
-                d.panel([25, cy - 8, 16, 16], 0x4c566b, 16);
-                d.panel(
-                    [27, cy - 6, 12, 12],
-                    if hot { 0x252e40 } else { 0x10151f },
-                    12,
-                );
+                d.panel([25, cy - 8, 16, 16], TRACK, 16);
+                d.panel([27, cy - 6, 12, 12], if hot { lit } else { page }, 12);
             }
             d.label(
                 [57, cy - 21, a - 82, 23],
@@ -989,21 +988,30 @@ impl Deck {
             };
             self.button(&d, r, key, hot, active);
             if hot {
-                hint = Some(match key {
-                    81 => "Back",
-                    32 if self.paused => "Play",
-                    32 => "Pause",
-                    37 => "Back 10 seconds",
-                    39 => "Forward 10 seconds",
-                    70 => "Fullscreen   F",
-                    80 => "Mini player   P",
-                    73 => "Playback stats   I",
-                    77 if muted => "Unmute   M",
-                    77 => "Mute   M",
-                    SUB => "Subtitles   J",
-                    _ => "Audio   A",
-                });
+                hint = Some((
+                    r,
+                    match key {
+                        81 => "Back",
+                        32 if self.paused => "Play",
+                        32 => "Pause",
+                        37 => "Back 10 seconds",
+                        39 => "Forward 10 seconds",
+                        70 => "Fullscreen   F",
+                        80 => "Mini player   P",
+                        73 => "Playback stats   I",
+                        77 if muted => "Unmute   M",
+                        77 => "Mute   M",
+                        SUB => "Subtitles   J",
+                        _ => "Audio   A",
+                    },
+                ));
             }
+        }
+        // The name of a button stands over it, between the button and the rail.
+        if let Some((r, name)) = hint.filter(|_| !mini) {
+            let w = d.label_width(name, 13, true) + 8;
+            let x = (r[0] + r[2] / 2 - w / 2).clamp(8, (a - w - 8).max(8));
+            d.label([x, 19, w, 18], name, 13, accent(), true, true);
         }
         if !mini {
             let start = 22;
@@ -1024,7 +1032,7 @@ impl Deck {
             } else if self.controls.info {
                 &self.controls.stats
             } else {
-                hint.unwrap_or(&context)
+                &context
             };
             let mut end = l.center - 90;
             if let Some((kind, _)) = self.segment() {
@@ -1038,11 +1046,7 @@ impl Deck {
                     [start, 33, end - start, 26],
                     text,
                     16,
-                    if hovering || hint.is_some() {
-                        accent()
-                    } else {
-                        FG
-                    },
+                    if hovering { accent() } else { FG },
                     true,
                     false,
                 );
@@ -1067,7 +1071,7 @@ impl Deck {
                         false,
                         false,
                     );
-                    d.panel([start + span, 64, 1, 14], 0x566071, 0);
+                    d.panel([start + span, 64, 1, 14], TRACK, 0);
                     d.label(
                         [start + span + 14, 60, width - span - 14, 21],
                         &format!("Finishes at {at}"),
@@ -1093,8 +1097,8 @@ impl Deck {
         if mini && !changing {
             let caption = if hovering {
                 format!("Seek to {}", clock(time))
-            } else if let Some(hint) = hint {
-                hint.to_owned()
+            } else if let Some((_, name)) = hint {
+                name.to_owned()
             } else {
                 format!("{} / {}", clock(self.pos), clock(self.duration))
             };

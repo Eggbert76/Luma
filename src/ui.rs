@@ -2207,16 +2207,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         continue;
                     }
                     let r = [x, y, cw, line - 22];
-                    let hot = !self.scrolling()
-                        && (self.mouse.1 >= 77 && inside(r, self.mouse) || self.focused(r));
-                    let lift = if hot && self.prefs[3] && !style::reduced() {
+                    let focused = self.focused(r);
+                    let over = self.mouse.1 >= 77 && inside(r, self.mouse) && !focused;
+                    let hot = !self.scrolling() && (over || focused);
+                    // Focus has its outline; only the pointer lifts a card.
+                    let lift = if hot && over && self.prefs[3] && !style::reduced() {
                         self.hover_started
                             .map_or(4, |t| card_lift(t.elapsed().as_secs_f32()))
                     } else {
                         0
                     };
                     let (x, y, cw, ch) = (x - lift, y - 2 * lift, cw + 2 * lift, ch + 2 * lift);
-                    if hot {
+                    if hot && over {
                         let id = txt(v, "Id");
                         let glow = *self.hub.fx.glows.entry(id.to_owned()).or_insert_with(|| {
                             let path = format!("/Items/{}/Images/", enc(id));

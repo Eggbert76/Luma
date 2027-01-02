@@ -484,6 +484,10 @@ impl Ui {
             {
                 self.key_focus = Some(r);
                 self.focus.in_page = self.focus_scroll(r).is_some();
+                // A menu lies over the control it belongs to.
+                if self.hub.ctx.popup.is_some() {
+                    return;
+                }
                 let c = self.focus_corner(r);
                 let [x, y, a, b] = r;
                 // White on a dark edge reads on any artwork; the gap keeps the
@@ -746,10 +750,14 @@ pub unsafe fn keyboard_keeps_its_place(u: &mut Ui, mem: HDC) {
     const SIZE: (i32, i32) = (1180, 774);
     let card = |u: &Ui| {
         let r = u.key_focus.expect("focus");
-        u.hits.iter().rev().find(|(o, _)| *o == r).map(|(_, a)| match a {
-            Act::Open(v) => txt(v, "Id").parse().unwrap(),
-            _ => 999,
-        })
+        u.hits
+            .iter()
+            .rev()
+            .find(|(o, _)| *o == r)
+            .map(|(_, a)| match a {
+                Act::Open(v) => txt(v, "Id").parse().unwrap(),
+                _ => 999,
+            })
     };
     // Draw until the scroll and the focus that follows it have settled.
     let settle = |u: &mut Ui| {
@@ -768,7 +776,8 @@ pub unsafe fn keyboard_keeps_its_place(u: &mut Ui, mem: HDC) {
         .map(|i| json!({"Id":i.to_string(),"Name":"Title","Type":"Movie"}))
         .collect();
     u.sections = vec![("Movies".into(), items)];
-    u.stack.push((Page::Browse("Movies".into(), String::new(), 0), 0));
+    u.stack
+        .push((Page::Browse("Movies".into(), String::new(), 0), 0));
     u.key_focus = None;
     settle(u);
     // Down goes to the page, then to the card below; Right to its neighbour.
@@ -789,11 +798,17 @@ pub unsafe fn keyboard_keeps_its_place(u: &mut Ui, mem: HDC) {
         settle(u);
         let now: i32 = card(u).expect("the focused card stays on screen");
         let r = u.key_focus.unwrap();
-        assert!(r[1] >= PAGE_TOP && r[1] + r[3] <= SIZE.1, "{now} is cut off: {r:?}");
+        assert!(
+            r[1] >= PAGE_TOP && r[1] + r[3] <= SIZE.1,
+            "{now} is cut off: {r:?}"
+        );
         seen.push(now);
     }
     let step = seen[1] - seen[0];
-    assert!(step >= 3 && seen.windows(2).all(|p| p[1] - p[0] == step || p[1] >= 54), "{seen:?}");
+    assert!(
+        step >= 3 && seen.windows(2).all(|p| p[1] - p[0] == step || p[1] >= 54),
+        "{seen:?}"
+    );
     // Tab walks every card in order, scrolling the page to reach it.
     u.scroll = 0;
     u.target = 0;

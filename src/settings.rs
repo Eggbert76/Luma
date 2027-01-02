@@ -260,7 +260,7 @@ impl Ui {
                 true,
             );
         }
-        self.hits.push((r, action));
+        self.hits.push(([x - 12, y, w + 12, h], action));
     }
     pub unsafe fn settings_view(&mut self, d: &Brush, width: i32, height: i32) {
         self.settings_state.scroll_track = None;
@@ -402,7 +402,7 @@ impl Ui {
         self.settings_heading(d, x, top, w, title, description);
         let clip_top = top + 78;
         let saved = d.clip([x - 12, clip_top, w + 12, bottom - clip_top]);
-        self.settings_state.view = Some([x, clip_top, w, bottom - clip_top]);
+        self.settings_state.view = Some([x - 12, clip_top, w + 12, bottom - clip_top]);
         let start = self.hits.len();
         let mut y = clip_top - self.settings_state.scroll;
         let row = if spacious {
