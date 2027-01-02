@@ -107,7 +107,6 @@ impl NativeRenderer {
                     height: size.1 as u32,
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                ..Default::default()
             },
         )?;
         let brush = target.CreateSolidColorBrush(&color(0xffffffff), None)?;

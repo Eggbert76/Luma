@@ -24,27 +24,8 @@ pub(crate) unsafe fn unwatched_badge(d: &Brush, [x, y, width, _]: Box4, item: &V
     let left = x + width - span - 9;
     let top = y + 9;
     let badge = [left, top, span, diameter];
-    // Keep the glass light-weight for dense poster grids. A small translucent
-    // accent halo and an inset dark glass surface stay legible over bright art
-    // without sampling or blurring each individual poster.
-    let opaque = style::opaque();
-    if !opaque {
-        d.soft_panel(
-            [left - 2, top - 2, span + 4, diameter + 4],
-            0x26000000 | accent(),
-            diameter + 4,
-        );
-    }
-    d.soft_panel(
-        badge,
-        (if opaque { 0xff000000 } else { 0x99000000 }) | style::mix(accent(), FG, 30),
-        diameter,
-    );
-    d.soft_panel(
-        [left + 1, top + 1, span - 2, diameter - 2],
-        (if opaque { 0xff000000 } else { 0xdc000000 }) | style::mix(0x09111c, accent(), 12),
-        diameter - 2,
-    );
+    // A restrained, non-sampling glass badge keeps dense libraries cheap to draw.
+    style::optical(d, badge, diameter, false);
     d.label(badge, &text, font, FG, true, true);
 }
 
@@ -88,7 +69,7 @@ pub enum Msg {
     Snapshot(u64, Vec<Section>),
     Discover(u64, Vec<Section>),
     Fav(u64, String, Res<bool>),
-    Surprise(u64, Option<Value>),
+    Surprise(u64, Res<Option<Value>>),
     Login(u64, Res<Api>),
     Connection(u64, Res<()>),
     Data(u64, Res<Vec<Section>>),
@@ -204,6 +185,8 @@ pub struct Ui {
     pub hits: Vec<(Box4, Act)>,
     pub art: HashMap<String, Option<Image>>,
     pub art_fades: HashMap<String, std::time::Instant>,
+    pub art_retry: HashMap<String, std::time::Instant>,
+    pub art_retry_visible: Option<std::time::Instant>,
     pub gen: u64,
     pub jobs: usize,
     pub sky: Image,
@@ -282,8 +265,9 @@ impl Ui {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.gen = self.gen.wrapping_add(1);
-        self.jobs = 0;
         self.art.retain(|_, img| img.is_some());
+        self.art_retry.clear();
+        self.art_retry_visible = None;
         self.busy = false;
         self.key_focus = None;
     }
@@ -358,7 +342,6 @@ impl Ui {
         };
         let (generation, cancel) = self.begin_load();
         api.cancel = Some(cancel);
-        self.jobs = 0;
         self.art.retain(|_, img| img.is_some());
         self.status = "Loading from Jellyfin…".into();
         self.target = self.scroll;
@@ -377,6 +360,9 @@ impl Ui {
         thread::spawn(move || {
             if let Some(rows) = cache::read(&api, &page) {
                 let _ = tx.send(Msg::Snapshot(generation, rows));
+            }
+            if matches!(page, Page::Home) && !player::reports_pending() {
+                progress_sync::recover(&api);
             }
             let data = if randomise {
                 api.home_with_spotlight(&recent)
@@ -1200,7 +1186,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         s.update_status = if file.is_some() {
                             "Installer verified. Select Install to start setup."
                         } else {
-                            "Download or checksum unavailable. Try View release."
+                            "Verified publisher signature unavailable or download failed. Use View release."
                         }
                         .into();
                         s.downloaded = file;
@@ -1240,11 +1226,17 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     }
                     self.load_cancel = None;
                     self.busy = false;
-                    if let Some(v) = v {
-                        self.status.clear();
-                        self.show_detail(v)
-                    } else {
-                        self.status = "No unwatched films found".into()
+                    match v {
+                        Ok(Some(v)) => {
+                            self.status.clear();
+                            self.show_detail(v);
+                        }
+                        result => {
+                            self.status = result
+                                .err()
+                                .unwrap_or_else(|| "No unwatched films found".into());
+                            self.hub.fx.toast(&self.status);
+                        }
                     }
                 }
                 Msg::Changed(user, id, cmd, res) => self.changed(user, id, cmd, res),
@@ -1268,15 +1260,41 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 },
                 Msg::Fav(_, _, _) => {}
                 Msg::Art(g, key, bytes) => {
+                    self.jobs = self.jobs.saturating_sub(1);
                     if g == self.gen {
-                        self.jobs = self.jobs.saturating_sub(1);
                         let logo = key.contains("/Images/Logo?");
+                        let had_bytes = !bytes.is_empty();
                         let image = Image::decode(bytes, logo);
                         if !logo && image.is_some() && !self.scrolling() && !style::reduced() {
                             self.art_fades
                                 .insert(key.clone(), std::time::Instant::now());
                         }
-                        self.art.insert(key, image);
+                        if image.is_some() {
+                            self.art_retry.remove(&key);
+                            self.art.insert(key, image);
+                        } else {
+                            if had_bytes {
+                                if let Some(api) = self.api.as_ref() {
+                                    hub::invalidate_artwork(api, &key);
+                                }
+                            }
+                            self.art.remove(&key);
+                            self.art_retry.insert(
+                                key,
+                                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                            );
+                            // Failed/absent artwork is common; keep negative cache bounded.
+                            if self.art_retry.len() > 256 {
+                                if let Some(oldest) = self
+                                    .art_retry
+                                    .iter()
+                                    .min_by_key(|(_, t)| *t)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.art_retry.remove(&oldest);
+                                }
+                            }
+                        }
                         self.trim_art();
                         if self.scrolling() {
                             break;
@@ -1471,7 +1489,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 Msg::SyncFailed => {
                     self.hub
                         .fx
-                        .toast("Could not save final playback progress. Check the server.");
+                        .toast("Playback sync failed. Fynvi will retry when Home refreshes.");
                 }
                 Msg::Done(result) => {
                     if let Some(d) = self.deck.take() {
@@ -1541,9 +1559,14 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 r[3],
             );
         } else {
-            style::glass(d, r, style::SMALL_CORNER, hot);
+            style::optical(d, r, style::CONTROL_CORNER, hot);
         }
-        d.label(r, label, 17, if primary { BG } else { FG }, true, true);
+        let size = if d.label_width(label, 17, true) + 20 > r[2] {
+            14
+        } else {
+            17
+        };
+        d.label(r, label, size, if primary { BG } else { FG }, true, true);
         self.hits.push((r, a))
     }
     pub(crate) unsafe fn poster(
@@ -1578,6 +1601,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             d.panel(r, PANEL, style::CARD_CORNER);
             if !self.scrolling()
                 && !style::reduced()
+                && !self.art_retry.contains_key(&key)
                 && self.art.get(&key).is_none_or(Option::is_none)
             {
                 style::shimmer(d, r);
@@ -1601,7 +1625,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         // Existing server artwork is available immediately. Internet lookups
         // use spare capacity and never take all five normal artwork slots.
         if let Some(online) = online.filter(|k| !self.art.contains_key(k)) {
-            if self.art.contains_key(&local) && self.jobs < 2 && !self.scrolling() {
+            if (self.art.contains_key(&local) || self.art_retry.contains_key(&local))
+                && self.jobs < 2
+                && !self.scrolling()
+            {
                 self.request_art(online);
             }
         }
@@ -1658,8 +1685,18 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         if self.jobs >= 5 || self.art.contains_key(&key) {
             return;
         }
+        if let Some(retry) = self.art_retry.get(&key).copied() {
+            if retry > std::time::Instant::now() {
+                self.art_retry_visible =
+                    Some(self.art_retry_visible.map_or(retry, |t| t.min(retry)));
+                return;
+            }
+            self.art_retry.remove(&key);
+        }
         let tx = self.tx.clone();
-        let mut api = self.api.clone().unwrap();
+        let Some(mut api) = self.api.clone() else {
+            return;
+        };
         api.cancel = self.load_cancel.clone();
         let g = self.gen;
         self.jobs += 1;
@@ -1671,6 +1708,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
     }
     pub unsafe fn render(&mut self, d: &Brush, width: i32, height: i32) {
         self.hits.clear();
+        self.art_retry_visible = None;
         if let Some(t) = self.hub.fx.startup {
             style::splash(d, width, height, t);
             return;
@@ -1706,7 +1744,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 );
                 d.wash([0, 0, width, height], 0xd0060911, 0xf0060911, true);
             }
-            style::glass(d, [x - 24, y - 24, 768, 436], style::GLASS_CORNER, false);
+            style::frosted(d, [x - 24, y - 24, 768, 436], style::GLASS_CORNER);
             d.soft_panel([x, y + 311, 720, 3], 0x52444455, 3);
             d.panel(
                 [
@@ -1797,10 +1835,8 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         if self.settings {
             for (i, e) in self.edits.into_iter().enumerate() {
-                if i != 0 || self.hub.editing.is_empty() {
-                    if IsWindowVisible(e) != 0 {
-                        ShowWindow(e, SW_HIDE);
-                    }
+                if (i != 0 || self.hub.editing.is_empty()) && IsWindowVisible(e) != 0 {
+                    ShowWindow(e, SW_HIDE);
                 }
             }
             self.settings_view(d, width, height);
@@ -1947,7 +1983,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             .map(|n| txt(&self.hub.config["library"][n], "view").to_string())
             .unwrap_or_default();
         if let Some(v) = self.detail.take() {
-            let h = ((height - 80) * 60 / 100).clamp(266, 840);
+            let series = txt(&v, "Type") == "Series";
+            let h = ((height - 80) * if height < 700 && !series { 66 } else { 60 } / 100)
+                .clamp(if series { 266 } else { 292 }, 840);
             let y = 78;
             self.hero(d, [0, y, width, h], &v, height - y - h);
             self.extra_panel(d, &v, l, y + h + 12, span, height - y - h - 12);
@@ -2044,7 +2082,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     || label == "Next up"
                     || label == "New episodes"
                     || matches!(page, Page::Series(..));
-                let gap = (span / 85).clamp(17, 30);
+                let gap = (span / 85).clamp(16, 26);
                 let aim = if wide {
                     if large {
                         (span / 5).clamp(330, 480)
@@ -2141,7 +2179,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             continue;
                         }
                         let hot = inside(r, self.mouse) || self.key_focus == Some(r);
-                        style::glass(d, r, style::GLASS_CORNER, hot);
+                        style::matte(d, r, style::CARD_CORNER, hot);
                         self.poster(d, [l + 8, r[1] + 8, 75, 112], v, false, false);
                         d.label(
                             [l + 104, r[1] + 10, span - 140, 32],
@@ -2286,7 +2324,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             5,
                         );
                         if wide {
-                            d.soft_panel([x + 12, y + 12, 104, 28], 0xd5090c12, 14);
+                            style::optical(d, [x + 12, y + 12, 104, 28], 14, false);
                             d.label(
                                 [x + 12, y + 12, 104, 28],
                                 &format!(
@@ -2304,11 +2342,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         d.glyph([x + cw - 40, y + 10, 30, 30], 0xe73e, 16, accent())
                     }
                     if resume {
-                        let size = if sofa {
-                            (cw / 19).clamp(21, 32)
-                        } else {
-                            (cw / 19).clamp(16, 24)
-                        };
+                        let (size, title_offset) = resume_text_layout(cw, ch, episode, sofa);
                         let pad = (cw / 23).clamp(12, 22);
                         let diameter = (cw / 8).clamp(36, 52);
                         let bottom = y + ch - 22;
@@ -2318,16 +2352,19 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         } else {
                             txt(v, "Name")
                         };
-                        let sub = if episode {
+                        let sub = if episode && ch < 150 {
+                            format!(
+                                "S{:02} E{:02}  {}",
+                                num(v, "ParentIndexNumber"),
+                                num(v, "IndexNumber"),
+                                txt(v, "Name")
+                            )
+                        } else if episode {
                             txt(v, "Name").to_owned()
                         } else {
                             metadata(v, false)
                         };
-                        let title_y = if episode {
-                            bottom - 3 * size - 20
-                        } else {
-                            bottom - 2 * size - 16
-                        };
+                        let title_y = y + title_offset;
                         d.label(
                             [x + pad, title_y, cap, size + 7],
                             name,
@@ -2336,7 +2373,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                             true,
                             false,
                         );
-                        if episode {
+                        if episode && ch >= 150 {
                             d.label(
                                 [x + pad, title_y + size + 8, cap, size + 3],
                                 &format!(
@@ -2505,8 +2542,41 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     for i in 0..4 {
                         style::shimmer(d, [l + i * (span / 4), top + 95, span / 4 - 14, span / 6])
                     }
-                } else if self.sections.is_empty() {
-                    self.button(d, [l, top + 45, 140, 36], "Retry", Act::Reload, false);
+                } else if self.sections.iter().all(|(_, items)| items.is_empty()) {
+                    if self.status == "No titles found." {
+                        if let Some(name) = library {
+                            let filtered = self.hub.config["library"][name]
+                                .as_object()
+                                .is_some_and(|c| !c.is_empty());
+                            if filtered {
+                                self.button(
+                                    d,
+                                    [l, top + 45, 166, 40],
+                                    "Reset filters",
+                                    Act::Pick("clear"),
+                                    true,
+                                );
+                            } else {
+                                self.button(
+                                    d,
+                                    [l, top + 45, 166, 40],
+                                    "Refresh library",
+                                    Act::Reload,
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.button(
+                                d,
+                                [l, top + 45, 150, 40],
+                                "Back to Home",
+                                Act::Go(Page::Home),
+                                false,
+                            );
+                        }
+                    } else {
+                        self.button(d, [l, top + 45, 140, 36], "Retry", Act::Reload, false);
+                    }
                 }
             }
         }
@@ -2637,7 +2707,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
 
                     center += ((old - center) as f32 * (1. - t).powi(3)).round() as i32;
                 }
-                d.soft_panel([center - 13, 54, 26, 3], 0xff000000 | accent(), 3);
+                d.soft_panel([center - 16, 54, 32, 3], 0xff000000 | accent(), 3);
             }
             d.label(
                 r,
@@ -2651,13 +2721,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 } else {
                     16
                 },
-                if active {
-                    FG
-                } else if hot {
-                    accent()
-                } else {
-                    DIM
-                },
+                if active || hot { FG } else { DIM },
                 active,
                 true,
             );
@@ -2689,7 +2753,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         self.icon_button(d, [right - 94, 19, 38, 38], 0xe716, Act::ActivityPopover);
         if self.detail.is_none() && !self.settings {
             let (sx, sw) = search_rect(width, pad);
-            style::frost(d, [sx, 19, sw, 38], 38);
+            style::optical(
+                d,
+                [sx, 19, sw, 38],
+                38,
+                inside([sx, 19, sw, 38], self.mouse),
+            );
             d.glyph([sx + 2, 19, 43, 38], 0xe721, 17, DIM);
             if GetFocus() != self.edits[3] && GetWindowTextLengthW(self.edits[3]) == 0 {
                 d.label(
@@ -2768,11 +2837,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         } else {
             16
         };
-        let width = (a * 38 / 100).clamp(410, 860);
+        let width = (a * 42 / 100).clamp(410, 960);
         let btn = (b / 13).clamp(44, 66);
         let base = y + b - (b / 6).clamp(54, 186) - btn;
         let top = y + (b * 19 / 100).max(92);
-        let logo_h = ((base - top) * if b < 430 { 34 } else { 42 } / 100).clamp(45, 252);
+        let logo_h = ((base - top) * if b < 430 { 25 } else { 37 } / 100).clamp(40, 232);
         if self.hub.fx.last_id != txt(v, "Id") {
             self.hub.fx.last_id = txt(v, "Id").into();
             if !style::reduced() {
@@ -2852,7 +2921,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             })
             .unwrap_or_default();
         let mut start = meta + 34;
-        if !genres.is_empty() && base - start > 60 {
+        if !genres.is_empty() && base - start >= 2 * (font + 5) + 38 {
             d.label(
                 [left, start, width, 29],
                 &genres,
@@ -2865,13 +2934,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         let available = base - start - 12;
         if available >= font + 5 {
-            d.label(
-                [left, start, width, available.min((font + 8) * 4)],
+            d.paragraph(
+                [left, start, width, available.min((font + 6) * 4)],
                 txt(v, "Overview"),
                 font,
                 0xe0e4ed,
-                false,
-                false,
             );
         }
         let series = txt(v, "Type") == "Series";
@@ -2928,7 +2995,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let info = [left + button[2] + 10, base, info_width, btn];
         let ix = info[0] + (info_width - info_group) / 2;
         let info_hot = inside(info, self.mouse);
-        style::glass(d, info, btn, info_hot);
+        style::optical(d, info, btn, info_hot);
         d.glyph(
             [ix, base, icon_width, btn],
             0xe946,
@@ -2960,7 +3027,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             };
             let r = [a - pad - 174, y + 86, 174, 36];
             let hot = inside(r, self.mouse);
-            d.soft_panel(r, if hot { 0xe52b3948 } else { 0xc017202d }, 36);
+            style::optical(d, r, 36, hot);
             let ink = if hot { accent() } else { FG };
             d.glyph([r[0] + 9, r[1], 25, r[3]], icon, 14, ink);
             d.label(
@@ -3153,7 +3220,6 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     (r, act)
                 }));
             self.hero_cache = Some(cache);
-            return;
         }
     }
     pub fn scrolling(&self) -> bool {
@@ -3225,6 +3291,13 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
     }
     pub fn animate(&mut self) -> bool {
         let mut dirty = self.hub.fx.tick(self.busy) || self.popup_moving();
+        if self
+            .art_retry_visible
+            .is_some_and(|t| t <= std::time::Instant::now())
+        {
+            self.art_retry_visible = None;
+            dirty = true;
+        }
         if self.jobs > 0
             && !style::reduced()
             && !self.scrolling()
@@ -3331,7 +3404,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
     }
     pub(crate) unsafe fn icon_button(&mut self, d: &Brush, r: Box4, code: u32, act: Act) {
         let hot = inside(r, self.mouse);
-        style::glass(d, r, r[3], hot);
+        style::optical(d, r, r[3], hot);
         d.glyph(r, code, 17, if hot { accent() } else { FG });
         self.hits.push((r, act));
     }
@@ -3339,7 +3412,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let series = txt(v, "Type") == "Series";
         let ep = txt(v, "Type") == "Episode";
         let big = a > 1700 && b > 490;
-        let inset = (a / 32).clamp(24, 84);
+        let inset = margin(a);
         let ph = if a >= 1080 && !ep {
             (b * 67 / 100).min(a / 5).min(470)
         } else {
@@ -3347,7 +3420,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         };
         let pw = ph * 2 / 3;
         let left = x + inset + if ph > 0 { pw + inset } else { 0 };
-        let width = (a * 44 / 100).clamp(315, 930);
+        let width = (a * if ep { 58 } else { 49 } / 100)
+            .clamp(380, 1020)
+            .min(a - left - inset);
         let img = a;
         let edge = x + a - img;
         let base_colour = style::palette().1;
@@ -3506,7 +3581,17 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             true,
             false,
         );
-        let th = if b > 560 && title(v).chars().count() > width as usize * 2 / fs as usize {
+        let heading = if ep {
+            txt(v, "Name").to_owned()
+        } else {
+            title(v)
+        };
+        let fs = if d.label_width(&heading, fs, true) > width {
+            (fs * 4 / 5).max(27)
+        } else {
+            fs
+        };
+        let th = if b > 420 && d.label_width(&heading, fs, true) > width {
             fs * 2 + 12
         } else {
             fs + 18
@@ -3519,7 +3604,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             th
         };
         if !has || !matches!(self.art.get(&logo), Some(Some(_))) {
-            d.label([left, top + 30, width, th], &title(v), fs, FG, true, false);
+            d.label([left, top + 30, width, th], &heading, fs, FG, true, false);
         }
         if has {
             self.image(d, [left, top + 30, width * 85 / 100, th], logo);
@@ -3548,6 +3633,19 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             None
         };
         let mut tags = badges(v);
+        if ep {
+            tags.insert(
+                0,
+                (
+                    format!(
+                        "S{:02} E{:02}",
+                        num(v, "ParentIndexNumber"),
+                        num(v, "IndexNumber")
+                    ),
+                    FG,
+                ),
+            );
+        }
         if let Some(e) = &episode {
             let streams = json!({"MediaStreams":e["MediaStreams"]});
             for tag in badges(&streams) {
@@ -3565,7 +3663,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 break;
             }
             let r = [cursor, meta, len, line];
-            d.soft_panel(r, 0xff000000 | style::mix(color, FG, 14), line);
+            style::matte(d, r, line, false);
             d.label(r, tag, size, *col, true, true);
             cursor += len + 9;
         }
@@ -3602,13 +3700,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             start += 34;
         }
         if by - start > body + 8 {
-            d.label(
+            d.paragraph(
                 [left, start, width, by - start - 9],
                 txt(v, "Overview"),
                 body,
                 0xd4dbe7,
-                false,
-                false,
             )
         }
         if txt(v, "Type") == "Person" {
@@ -3723,7 +3819,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             {
                 let w = if big { 172 } else { 140 };
                 let r = [anchor + i as i32 * (w + 10), by, w, btn];
-                style::glass(d, r, btn, inside(r, self.mouse) || active);
+                style::optical(d, r, btn, inside(r, self.mouse) || active);
                 d.label(
                     r,
                     label,
@@ -3735,7 +3831,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 self.hits.push((r, act));
             }
         }
-        if ep && !txt(v, "SeriesId").is_empty() && a > 910 {
+        if ep && !txt(v, "SeriesId").is_empty() {
             self.button(
                 d,
                 [left + bw + if p > 0 { 170 } else { 15 }, by, 145, btn],
@@ -3956,7 +4052,13 @@ fn title_fields() {
 }
 pub unsafe fn cinema_fade(d: &Brush, [x, y, a, b]: Box4, top: i32, tint: u32) {
     d.wash([x, y, a * 75 / 100, b], 0xea000000 | tint, tint, false);
-    d.wash([x, y, a * 49 / 100, b], 0x92090c12, 0x00090c12, false);
+    d.wash([x, y, a * 44 / 100, b], 0xc0090c12, 0x90090c12, false);
+    d.wash(
+        [x + a * 44 / 100, y, a * 22 / 100, b],
+        0x90090c12,
+        0x00090c12,
+        false,
+    );
     d.wash([x, y, a, top], 0xdc090c12, 0x00090c12, true);
     let fade = b * 50 / 100;
     let bg = style::palette().1;
@@ -3986,7 +4088,7 @@ impl Ui {
         self.hits.push(([0, 77, w, h - 77], Act::Back));
         self.hits.push(([0, 0, w, 76], Act::Back));
         if self.welcome {
-            style::frost(d, [x, y, pw, 300], 40);
+            style::frosted(d, [x, y, pw, 300], 40);
             d.logo(x + 24, y + 24);
             d.label(
                 [x + 24, y + 78, pw - 48, 44],
@@ -4013,7 +4115,7 @@ impl Ui {
             );
             return;
         }
-        style::frost(d, [x, y, pw, 345], 40);
+        style::frosted(d, [x, y, pw, 345], 40);
         d.label(
             [x + 24, y + 8, pw - 80, 44],
             "Search & commands",
@@ -4023,7 +4125,7 @@ impl Ui {
             false,
         );
         self.icon_button(d, [x + pw - 54, y + 10, 38, 38], 0xe711, Act::Back);
-        style::glass(d, [x + 16, y + 58, pw - 32, 44], 20, false);
+        style::optical(d, [x + 16, y + 58, pw - 32, 44], 20, false);
         self.button(
             d,
             [x + 16, y + 111, pw - 32, 38],
@@ -4055,6 +4157,28 @@ impl Ui {
                 act,
                 false,
             );
+        }
+    }
+}
+fn resume_text_layout(w: i32, h: i32, episode: bool, sofa: bool) -> (i32, i32) {
+    let three = episode && h >= 150;
+    let ideal = if sofa {
+        (w / 19).clamp(21, 32)
+    } else {
+        (w / 19).clamp(16, 24)
+    };
+    let available = if three { (h - 85) / 3 } else { (h - 81) / 2 };
+    let size = ideal.min(available).max(13);
+    let y = h - 22 - if three { 3 * size + 20 } else { 2 * size + 16 };
+    (size, y.max(43))
+}
+#[test]
+fn foundation_compact_resume_layout() {
+    for h in [128, 160, 198, 320] {
+        for w in [260, 444, 520] {
+            let (size, y) = resume_text_layout(w, h, true, false);
+            assert!(y >= 43, "title overlaps time badge: {w}x{h}");
+            assert!(size >= 13);
         }
     }
 }

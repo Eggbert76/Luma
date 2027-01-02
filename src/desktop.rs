@@ -42,7 +42,6 @@ impl Gpu {
                 // The UI clock schedules submissions; don't block a second
                 // time in EndDraw waiting for a refresh. DWM composites them.
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                ..Default::default()
             },
         )?;
         let frame = target.CreateBitmap(

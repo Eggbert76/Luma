@@ -68,11 +68,14 @@ fn version(s: &str) -> Option<[u32; 3]> {
     p.try_into().ok()
 }
 fn valid(v: &str, exe: &[u8], sig: &[u8]) -> bool {
+    verified_payload(&format!("Luma/{v}/"), exe, sig)
+}
+fn verified_payload(domain: &str, exe: &[u8], sig: &[u8]) -> bool {
     if sig.len() != 384 || exe.len() > 64 * 1024 * 1024 || !exe.starts_with(b"MZ") {
         return false;
     }
     // Keep the existing signing domain so prior publisher tooling stays compatible.
-    let mut data = format!("Luma/{v}/").into_bytes();
+    let mut data = domain.as_bytes().to_vec();
     data.extend_from_slice(exe);
     unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();
@@ -207,6 +210,8 @@ fn signed_release() {
 pub struct Download {
     file: std::path::PathBuf,
     digest: String,
+    version: String,
+    signature: Vec<u8>,
 }
 fn digest(bytes: &[u8]) -> Option<String> {
     unsafe {
@@ -258,35 +263,52 @@ pub fn download(progress: impl Fn(usize, usize)) -> Option<Download> {
         .iter()
         .find(|a| a["name"] == name)?["size"]
         .as_u64()? as usize;
+    // An independent pinned publisher signature is mandatory for in-app execution.
+    let v = name
+        .strip_prefix("Fynvi-")?
+        .strip_suffix("-Setup.exe")?
+        .to_owned();
+    if total == 0 || total > 64 * 1024 * 1024 {
+        return None;
+    }
+    let signature = crate::server::Api::release_asset(&format!("{path}.sig"), &|_| {}).ok()?;
+    if signature.len() != 384 {
+        return None;
+    }
     let bytes = crate::server::Api::release_asset(&path, &|n| progress(n, total)).ok()?;
     if bytes.len() != total {
         return None;
     }
-    if !bytes.starts_with(b"MZ") || digest(&bytes)? != expected {
+    if digest(&bytes)? != expected
+        || !verified_payload(&format!("Fynvi/installer/{v}/"), &bytes, &signature)
+    {
         return None;
     }
     let dir = crate::hub::root().join("Updates");
     fs::create_dir_all(&dir).ok()?;
     let file = dir.join(name);
-    if !file.exists() {
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&file)
-            .ok()?;
-        f.write_all(&bytes).ok()?;
-    }
-    if fs::read(&file).ok()? != bytes {
-        return None;
+    // Repair corrupt/partial old downloads via an atomic replacement.
+    if fs::read(&file).ok().as_deref() != Some(bytes.as_slice()) {
+        crate::session::atomic_write(&file, &bytes).ok()?;
     }
     Some(Download {
         file,
         digest: expected,
+        version: v,
+        signature,
     })
 }
 impl Download {
     pub fn install(&self) -> Option<()> {
-        if digest(&fs::read(&self.file).ok()?)? != self.digest {
+        let bytes = fs::read(&self.file).ok()?;
+        if version(&self.version)? <= version(env!("CARGO_PKG_VERSION"))?
+            || digest(&bytes)? != self.digest
+            || !verified_payload(
+                &format!("Fynvi/installer/{}/", self.version),
+                &bytes,
+                &self.signature,
+            )
+        {
             return None;
         }
         let file = crate::w(self.file.to_str()?);
@@ -301,6 +323,24 @@ impl Download {
             )
         };
         (result.0 as usize > 32).then_some(())
+    }
+}
+#[test]
+fn foundation_installer_signature() {
+    assert!(!verified_payload(
+        "Fynvi/installer/4.2.0/",
+        b"MZfake",
+        &[0; 384]
+    ));
+    if let Ok(path) = std::env::var("FYNVI_SIGNED_INSTALLER_TEST") {
+        let exe = fs::read(&path).unwrap();
+        let sig = fs::read(format!("{path}.sig")).unwrap();
+        let domain = format!("Fynvi/installer/{}/", env!("CARGO_PKG_VERSION"));
+        assert!(verified_payload(&domain, &exe, &sig));
+        assert!(!verified_payload("Fynvi/installer/99.0.0/", &exe, &sig));
+        let mut changed = exe;
+        changed[100] ^= 1;
+        assert!(!verified_payload(&domain, &changed, &sig));
     }
 }
 #[test]

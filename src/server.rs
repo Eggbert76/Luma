@@ -17,6 +17,90 @@ impl Drop for Handle {
         }
     }
 }
+// Bound active network work across page changes, with a reserved playback lane.
+struct Permit(&'static std::sync::atomic::AtomicUsize);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+static GENERAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DOWNLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn try_permit(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Permit> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Permit(counter))
+}
+fn request_permit(api: &Api, class: u8, asset: bool) -> Res<Permit> {
+    let (counter, max) = if asset {
+        (&DOWNLOADS, 2)
+    } else if class == 2 {
+        (&REPORTS, 3)
+    } else {
+        (&GENERAL, 8)
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if api.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        if let Some(p) = try_permit(counter, max) {
+            return Ok(p);
+        }
+        if start.elapsed().as_secs() >= 5 {
+            return Err("Network queue busy. Please retry.".into());
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+#[test]
+fn foundation_request_permit_limit() {
+    static TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let a = try_permit(&TEST, 2).unwrap();
+    let b = try_permit(&TEST, 2).unwrap();
+    assert!(try_permit(&TEST, 2).is_none());
+    drop(a);
+    assert!(try_permit(&TEST, 2).is_some());
+    drop(b);
+    assert_eq!(TEST.load(Ordering::Acquire), 0);
+}
+// WinHTTP sessions are thread-safe. Reuse a small fixed set, separated by
+// proxy policy and timeout class. Request handles retain their own headers.
+fn pooled_session(mode: u32, class: u8) -> Res<*mut c_void> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashMap<(u32, u8), usize>>> = OnceLock::new();
+    let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
+    if let Some(&raw) = pool.get(&(mode, class)) {
+        return Ok(raw as *mut c_void);
+    }
+    unsafe {
+        let session = handle(WinHttpOpen(
+            w(concat!("Fynvi/", env!("CARGO_PKG_VERSION"))).as_ptr(),
+            mode,
+            null(),
+            null(),
+            0,
+        ))?;
+        let (resolve, connect, send, receive) = match class {
+            1 => (2000, 2500, 3000, 4000),
+            2 => (1500, 2000, 2000, 3000),
+            _ => (5000, 5000, 10000, 18000),
+        };
+        if WinHttpSetTimeouts(session.0, resolve, connect, send, receive) == 0 {
+            return Err(fail());
+        }
+        let raw = session.0;
+        pool.insert((mode, class), raw as usize);
+        std::mem::forget(session); // Process-lifetime pool, OS releases at exit.
+        Ok(raw)
+    }
+}
+
 fn fail() -> String {
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
@@ -68,12 +152,15 @@ impl Api {
         }
     }
     pub fn list(&self, path: &str) -> Vec<Value> {
-        let Ok(v) = self.get(path) else { return vec![] };
+        self.list_checked(path).unwrap_or_default()
+    }
+    pub fn list_checked(&self, path: &str) -> Res<Vec<Value>> {
+        let v = self.get(path)?;
         v["Items"]
             .as_array()
             .or_else(|| v.as_array())
             .cloned()
-            .unwrap_or_default()
+            .ok_or_else(|| "Jellyfin returned an unexpected library response. Try again.".into())
     }
     pub fn discover(&self, seed: Option<Value>) -> Vec<Section> {
         let mut rows = vec![];
@@ -195,30 +282,32 @@ impl Api {
         }
         unsafe {
             let (host, port, prefix, ssl) = parse(&self.base)?;
-            let s = handle(WinHttpOpen(
-                w(concat!("Fynvi/", env!("CARGO_PKG_VERSION"))).as_ptr(),
-                if auth && !self.proxy {
-                    WINHTTP_ACCESS_TYPE_NO_PROXY
-                } else {
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-                },
-                null(),
-                null(),
-                0,
-            ))?;
-            if path.contains("/RemoteImages?") || self.base == "https://image.tmdb.org" {
-                WinHttpSetTimeouts(s.0, 2000, 2500, 3000, 4000);
+            let class = if path.contains("/RemoteImages?") || self.base == "https://image.tmdb.org"
+            {
+                1
             } else if path.starts_with("/Sessions/Playing") {
-                WinHttpSetTimeouts(s.0, 1500, 2000, 2000, 3000);
+                2
             } else {
-                WinHttpSetTimeouts(s.0, 5000, 5000, 10000, 18000);
-            }
+                0
+            };
+            let mode = if auth && !self.proxy {
+                WINHTTP_ACCESS_TYPE_NO_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            };
+            let asset = headers.is_none()
+                && !auth
+                && self.base == "https://github.com"
+                && path.starts_with("/Eggbert76/Fynvi-Jellyfin/releases/download/");
+            let _permit = request_permit(self, class, asset)?;
+            let s = pooled_session(mode, class)?;
+            let started = std::time::Instant::now();
             let connect_host = if host.contains(':') {
                 format!("[{host}]")
             } else {
                 host.to_owned()
             };
-            let c = handle(WinHttpConnect(s.0, w(&connect_host).as_ptr(), port, 0))?;
+            let c = handle(WinHttpConnect(s, w(&connect_host).as_ptr(), port, 0))?;
             let r = handle(WinHttpOpenRequest(
                 c.0,
                 w(verb).as_ptr(),
@@ -228,19 +317,16 @@ impl Api {
                 null(),
                 if ssl { WINHTTP_FLAG_SECURE } else { 0 },
             ))?;
-            let flag = WINHTTP_DISABLE_REDIRECTS;
+            // No cookies may be carried between profiles in the shared session.
             // Only public installer downloads need GitHub's HTTPS asset redirect.
-            let asset = headers.is_none()
-                && !auth
-                && self.base == "https://github.com"
-                && path.starts_with("/Eggbert76/Fynvi-Jellyfin/releases/download/");
-            if !asset
-                && WinHttpSetOption(
-                    r.0,
-                    WINHTTP_OPTION_DISABLE_FEATURE,
-                    &flag as *const _ as _,
-                    4,
-                ) == 0
+
+            let flag = WINHTTP_DISABLE_COOKIES | if asset { 0 } else { WINHTTP_DISABLE_REDIRECTS };
+            if WinHttpSetOption(
+                r.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                &flag as *const _ as _,
+                4,
+            ) == 0
             {
                 return Err(fail());
             }
@@ -268,6 +354,9 @@ impl Api {
                 || WinHttpReceiveResponse(r.0, null_mut()) == 0
             {
                 return Err(fail());
+            }
+            if self.cancelled() {
+                return Err(CANCELLED.into());
             }
             let mut code = 0u32;
             if WinHttpQueryHeaders(
@@ -314,6 +403,17 @@ impl Api {
                 if self.cancelled() {
                     return Err(CANCELLED.into());
                 }
+                if started.elapsed().as_secs()
+                    >= if asset {
+                        180
+                    } else if class == 2 {
+                        12
+                    } else {
+                        35
+                    }
+                {
+                    return Err("Request deadline exceeded.".into());
+                }
                 let mut n = 0;
                 if WinHttpReadData(r.0, buf.as_mut_ptr() as _, 16384, &mut n) == 0 {
                     return Err(fail());
@@ -325,7 +425,7 @@ impl Api {
                 if let Some(progress) = progress {
                     progress(out.len())
                 }
-                if out.len() > 24_000_000 {
+                if out.len() > if asset { 64 * 1024 * 1024 } else { 24_000_000 } {
                     return Err("Response too large".into());
                 }
             }
@@ -398,14 +498,7 @@ impl Api {
     }
     pub fn page(&self, page: &Page) -> Res<Vec<Section>> {
         let u = &self.user;
-        let list = |path: String| -> Res<Vec<Value>> {
-            let v = self.get(&path)?;
-            Ok(v["Items"]
-                .as_array()
-                .or_else(|| v.as_array())
-                .cloned()
-                .unwrap_or_default())
-        };
+        let list = |path: String| self.list_checked(&path);
         let mut sections = vec![];
         match page {
             Page::Home => {
@@ -422,20 +515,14 @@ impl Api {
                         next.join().unwrap_or_else(|_| Err(CANCELLED.into())),
                     )
                 });
-                let latest = latest?;
-                for (label, result) in [("Continue watching", resume), ("Next up", next)] {
-                    match result {
-                        Ok(items) if !items.is_empty() => sections.push((label.into(), items)),
-                        Err(e) if e == SESSION_EXPIRED || e == CANCELLED => return Err(e),
-                        _ => {}
-                    }
-                }
-                sections.push(("Recently added".into(), latest));
-                clean_home(&mut sections);
+                sections = home_rows(latest, resume, next)?;
             }
             Page::Browse(title, filter, start) => {
                 let v=self.get(&format!("/Items?UserId={u}&Recursive=true&EnableUserData=true&Fields=Overview,Genres,ItemCounts,RemoteTrailers,Studios,MediaStreams,LocalTrailerCount&Limit=60&StartIndex={start}&{filter}"))?;
-                let items = v["Items"].as_array().cloned().unwrap_or_default();
+                let items = v["Items"]
+                    .as_array()
+                    .cloned()
+                    .ok_or("Jellyfin returned an unexpected library response. Try again.")?;
                 let total = v["TotalRecordCount"].as_u64().unwrap_or(0);
                 sections.push((format!("{title}    /    {total}"), items))
             }
@@ -646,4 +733,72 @@ fn spotlight_favours_unseen() {
     assert!(fresh
         .iter()
         .all(|v| !old.as_array().unwrap().contains(&v["Id"])));
+}
+fn home_rows(
+    latest: Res<Vec<Value>>,
+    resume: Res<Vec<Value>>,
+    next: Res<Vec<Value>>,
+) -> Res<Vec<Section>> {
+    let mut rows = vec![];
+    let latest = latest?;
+    for (label, result) in [("Continue watching", resume), ("Next up", next)] {
+        let items = result?;
+        if !items.is_empty() {
+            rows.push((label.into(), items));
+        }
+    }
+    rows.push(("Recently added".into(), latest));
+    clean_home(&mut rows);
+    Ok(rows)
+}
+#[test]
+fn foundation_home_requires_complete_rows() {
+    assert!(home_rows(Ok(vec![]), Err("offline".into()), Ok(vec![])).is_err());
+    let rows = home_rows(
+        Ok(vec![json!({"Id":"one","Type":"Movie"})]),
+        Ok(vec![]),
+        Ok(vec![]),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "Recently added");
+}
+
+#[test]
+fn refinement_malformed_library_is_not_empty() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = Api {
+        base: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let worker = thread::spawn(move || {
+        for body in [
+            r#"{"Status":"Unavailable"}"#,
+            r#"{"Items":[],"TotalRecordCount":0}"#,
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+    let page = Page::Browse("Movies".into(), "IncludeItemTypes=Movie".into(), 0);
+    let malformed = api.page(&page);
+    let empty = api.page(&page);
+    worker.join().unwrap();
+    assert!(malformed.is_err());
+    assert!(empty.unwrap()[0].1.is_empty());
 }

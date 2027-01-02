@@ -26,11 +26,36 @@ pub(crate) fn protect(mut bytes: Vec<u8>, encrypt: bool) -> Option<Vec<u8>> {
     }
 }
 
+// Flush a unique sibling temporary file before replacing the prior value.
+pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 pub fn save_named(a: &Api, label: &str) -> Option<()> {
     let file = path()?;
     fs::create_dir_all(file.parent()?).ok()?;
     let data = json!([a.base, a.user, a.token, a.device, label]).to_string();
-    fs::write(file, protect(data.into_bytes(), true)?).ok()
+    atomic_write(&file, &protect(data.into_bytes(), true)?).ok()
 }
 
 pub fn load_named() -> Option<(Api, String)> {
@@ -74,7 +99,10 @@ pub fn prefs() -> [bool; 5] {
 }
 pub fn store(v: [bool; 5]) {
     if let Some(p) = path() {
-        let _ = fs::write(p.with_file_name("display.json"), json!(v).to_string());
+        let _ = atomic_write(
+            &p.with_file_name("display.json"),
+            json!(v).to_string().as_bytes(),
+        );
     }
 }
 
@@ -87,7 +115,7 @@ fn archive(id: &str) -> Option<PathBuf> {
 pub fn park(api: &Api, label: &str) -> Option<()> {
     let p = archive(&hub::key(api))?;
     let data = json!([api.base, api.user, api.token, api.device, label]).to_string();
-    fs::write(p, protect(data.into_bytes(), true)?).ok()
+    atomic_write(&p, &protect(data.into_bytes(), true)?).ok()
 }
 pub fn unpark(id: &str) -> Option<(Api, String)> {
     let bytes = fs::read(archive(id)?).ok()?;
@@ -128,4 +156,12 @@ pub fn profiles() -> Vec<(String, Act)> {
         }
     }
     out
+}
+#[test]
+fn foundation_atomic_write_overwrites() {
+    let p = std::env::temp_dir().join(format!("fynvi-atomic-{}", std::process::id()));
+    atomic_write(&p, b"first").unwrap();
+    atomic_write(&p, b"second").unwrap();
+    assert_eq!(fs::read(&p).unwrap(), b"second");
+    fs::remove_file(p).unwrap();
 }

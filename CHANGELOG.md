@@ -1,5 +1,48 @@
 # Changelog
 
+## 4.4.0 - Refinement
+
+- Restore restrained, 4.2-inspired translucent control surfaces with softer edges. Preserve frosted popovers, matte content, reduced transparency and compact playback controls.
+- Remove the per-control CPU lens sampling pass; retain bounded backdrop blur for frosted popovers.
+- Retry failed or missing artwork after a bounded cooldown, without permanently pinning placeholders in the decoded image cache.
+- Distinguish malformed responses and failed episode, related-title and surprise requests from valid empty results. Offer retry on title detail failures.
+- Extend automated regression coverage for artwork failure, glass material contrast and malformed library responses.
+
+## 4.3.2 - Optical
+
+- Bounded optical backdrop refraction with curved edge displacement, adaptive smoke tint and directional specular highlights on in-app floating controls.
+- Separate video layers retain a translucent fallback; frost, matte and reduced transparency remain unchanged.
+- Added refraction geometry, pixel and contrast tests.
+
+## 4.3.1 - Materials
+
+- Dedicated Optical Glass, Frosted Surface and Matte Surface recipes with shared theme-aware colours, opacity, edge lighting and antialiased corners.
+- Optical controls for navigation, search, spotlight, playback, picture-in-picture and artwork counts; frosted menus, dialogs, server activity popovers and track selectors; matte settings, library list rows and server activity page.
+- Real bounded backdrop blur on in-app frosted panels where available; dense frosted fallback for the separate video window and unsupported capture paths. No new GPU shader or live video capture.
+- Reduced transparency selects solid materials, including the optical playback layer; playback retains the background-free title and mini-player seek bar.
+- Added all-theme material recipe and pixel fixture tests.
+
+
+## 4.3.0 - Refinement
+
+- Calmer, more legible glass materials with consistent control corners and the existing solid transparency fallback.
+- Responsive Home and detail text, measured synopsis wrapping, dedicated episode title and season/episode badge, and View season at compact window sizes.
+- Filter popovers separate field and value, highlight the current choice, and use Escape to dismiss or Left to return to the filter list.
+- More readable settings rows, wider value buttons, bounded ultrawide layouts and wrapping descriptions.
+- Compact playback console shows elapsed time, seek target and control hints.
+- Empty search and library results provide useful recovery actions rather than an unexplained blank screen.
+- Updated splash and Windows release build verification.
+
+## 4.2.0 - Foundation
+
+- Shared WinHTTP connection sessions with separated proxy/timeout policies, disabled cookies, read deadlines, capped request lanes and a bounded artwork queue across page changes.
+- Home retains the last complete snapshot when a required section fails; refresh to retry instead of showing an incorrectly empty library.
+- Playback negotiation includes the actual resume position; encrypted pending final progress can retry when Home reconnects, only if the server position is unchanged and the item is not marked watched.
+- Atomic session, profile, preference and integration writes; interrupted updater files can be recovered.
+- In-app installation requires an independent pinned publisher signature in addition to GitHub's checksum; unsigned releases remain available via the browser.
+- Fix compact Continue Watching title/badge overlap; retain season/episode information in a combined caption at smaller heights.
+- Additional regression tests and Clippy diagnostics in CI.
+
 ## 4.1.3 - Library polish
 
 - Accent-tinted glass unwatched badges adapt to the selected theme, with a solid reduced-transparency alternative.

@@ -88,9 +88,9 @@ impl Ui {
     ) {
         let hover = inside(r, self.mouse);
         if selected {
-            style::glass(d, r, 16, false);
+            style::matte(d, r, style::SMALL_CORNER, true);
         } else if hover {
-            d.soft_panel(r, 0x10000000 | FG, 14);
+            d.soft_panel(r, 0xff000000 | glass::matte_colour(true, false), 14);
         }
         if selected {
             d.panel([r[0] + 1, r[1] + 10, 3, r[3] - 20], accent(), 4);
@@ -134,8 +134,8 @@ impl Ui {
         d.label(
             [x + 12, y, w - 12, 32],
             title,
-            if w >= 1200 { 22 } else { 18 },
-            accent(),
+            if w >= 1200 { 21 } else { 18 },
+            FG,
             true,
             false,
         );
@@ -155,10 +155,19 @@ impl Ui {
         // Rows form a quiet continuous list rather than independent slabs.
         // The material is reserved for the navigation selection and controls.
         if hover {
-            d.soft_panel(r, 0x12000000 | FG, 12);
+            d.soft_panel(
+                r,
+                0xff000000
+                    | style::mix(
+                        glass::matte_colour(false, false),
+                        glass::matte_colour(true, true),
+                        48,
+                    ),
+                12,
+            );
         }
         d.panel([x + 16, y + h - 1, w - 32, 1], border(), 0);
-        let big = h >= 86;
+        let big = h >= 80;
         let reserved = if on.is_some() {
             if big {
                 112
@@ -172,34 +181,31 @@ impl Ui {
                 160
             }
         };
+        let desc_size = if big { 17 } else { 14 };
+        let desc_lines = if d.label_width(desc, desc_size, false) > w - reserved - 24 && h >= 74 {
+            2
+        } else {
+            1
+        };
+        let title_h = if big { 32 } else { 27 };
+        let desc_h = (desc_size + 6) * desc_lines;
+        let text_top = y + (h - title_h - desc_h) / 2;
         d.label(
-            [
-                x + 18,
-                y + (h - if big { 62 } else { 48 }) / 2,
-                w - reserved - 24,
-                if big { 32 } else { 27 },
-            ],
+            [x + 18, text_top, w - reserved - 24, title_h],
             title,
             if big { 24 } else { 17 },
             FG,
             true,
             false,
         );
-        d.label(
-            [
-                x + 18,
-                y + (h - if big { 62 } else { 48 }) / 2 + if big { 35 } else { 28 },
-                w - reserved - 24,
-                if big { 27 } else { 24 },
-            ],
+        d.paragraph(
+            [x + 18, text_top + title_h, w - reserved - 24, desc_h],
             desc,
-            if big { 18 } else { 14 },
+            desc_size,
             DIM,
-            false,
-            false,
         );
         if let Some(on) = on {
-            let (sw, sh) = if big { (62, 34) } else { (44, 26) };
+            let (sw, sh) = if big { (58, 32) } else { (46, 26) };
             let switch = [x + w - sw - 22, y + (h - sh) / 2, sw, sh];
             d.soft_panel(
                 switch,
@@ -223,13 +229,19 @@ impl Ui {
                 knob,
             );
         } else {
-            let (bw, bh) = if big { (154, 44) } else { (126, 36) };
+            let (bw, bh) = if big { (164, 44) } else { (142, 36) };
             let button = [x + w - bw - 18, y + (h - bh) / 2, bw, bh];
-            style::glass(d, button, 18, hover);
+            style::matte(d, button, style::CONTROL_CORNER, hover);
+            let size = if big { 17 } else { 14 };
+            let size = if d.label_width(label, size, true) > bw - 12 {
+                13
+            } else {
+                size
+            };
             d.label(
                 button,
                 label,
-                if big { 17 } else { 14 },
+                size,
                 if hover { accent() } else { FG },
                 true,
                 true,
@@ -248,27 +260,19 @@ impl Ui {
             if spacious { 288 } else { 248 },
         );
         let mut x = left + rail + 38;
-        let w = (span - rail - 52).min(
-            if self.settings_state.category == Category::Appearance && spacious {
-                2480
-            } else {
-                1400
-            },
-        );
+        let w = (span - rail - 52).min(if spacious { 1840 } else { 1240 });
         let top = 80;
         let navstep = if spacious { 52 } else { 40 };
         let split = top + 50 + 5 * navstep;
         let bottom = height - 20;
-        // Native header and quiet sidebar share the app's active theme.
-        d.panel([0, 0, width, height], style::palette().1, 0);
-        if !style::opaque() {
-            d.wash(
-                [0, 0, width, height],
-                0x16000000 | style::palette().2,
-                0x08000000 | style::palette().4,
-                false,
-            );
-        }
+        // Matte settings canvas: solid, calm, independent of background artwork.
+        style::matte_canvas(d, [0, 0, width, height], false);
+        style::matte(
+            d,
+            [left, top, rail, height - top - 20],
+            style::CARD_CORNER,
+            false,
+        );
         self.icon_button(d, [left, 13, 38, 38], 0xe72b, Act::Back);
         d.label([left + 51, 10, 168, 43], "Settings", 23, FG, true, false);
         d.panel([left, 64, span, 1], border(), 0);
@@ -387,7 +391,13 @@ impl Ui {
         let saved = d.clip([x, clip_top, w, bottom - clip_top]);
         let start = self.hits.len();
         let mut y = clip_top - self.settings_state.scroll;
-        let row = if spacious { 96 } else { 66 };
+        let row = if spacious {
+            88
+        } else if w >= 900 {
+            72
+        } else {
+            82
+        };
         let columns = 1;
         let gap = 16;
         let mut cell = (w - gap * (columns - 1)) / columns;
@@ -995,7 +1005,7 @@ impl Ui {
             _=>("Trusted update folder","Enter an absolute folder path for publisher-signed releases. Leave blank to disable.","C:\\Fynvi\\Releases"),
         };
         self.settings_heading(d, x, y, w, title, description);
-        style::glass(d, [x, y + 96, w, 190], style::GLASS_CORNER, false);
+        style::matte(d, [x, y + 96, w, 190], style::CARD_CORNER, false);
         d.label([x + 18, y + 106, w - 36, 27], hint, 14, DIM, false, false);
         d.panel([x + 18, y + 140, w - 36, 48], border(), 12);
         d.panel([x + 19, y + 141, w - 38, 46], PANEL, 10);

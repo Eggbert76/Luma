@@ -815,7 +815,7 @@ impl Deck {
                 let hovered = hot == Some(action);
                 match action {
                     DockAction::Expand | DockAction::Close => {
-                        style::glass(d, r, 38, hovered);
+                        glass::optical_sheet(d, r, 38, hovered);
                         d.glyph(
                             r,
                             if action == DockAction::Close {

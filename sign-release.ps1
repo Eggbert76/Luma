@@ -1,7 +1,7 @@
-param([string]$Exe,[string]$Version,[switch]$Initialise)
+param([string]$Exe,[string]$Version,[switch]$Initialise,[switch]$Installer,[string]$KeyFile)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security
-$keyFile=Join-Path $PSScriptRoot 'work\publisher.dpapi'
+if (!$KeyFile) { $KeyFile=Join-Path $PSScriptRoot 'work\publisher.dpapi' }
 $public=Join-Path $PSScriptRoot 'src\publisher.bin'
 $rsa=[Security.Cryptography.RSACng]::new(3072)
 try {
@@ -18,7 +18,15 @@ try {
  $rsa=[Security.Cryptography.RSACng]::new([Security.Cryptography.CngKey]::Import($blob,[Security.Cryptography.CngKeyBlobFormat]::GenericPrivateBlob))
  if($Version -notmatch '^\d+\.\d+\.\d+$'){ throw 'Expected a three-part version' }
  $path=(Resolve-Path -LiteralPath $Exe).Path
- if((Get-Item -LiteralPath $path).VersionInfo.FileVersion -ne $Version){throw 'Version mismatch'}
- $payload=[byte[]]([Text.Encoding]::ASCII.GetBytes("Luma/$Version/")+[IO.File]::ReadAllBytes($path))
+ $actual=(Get-Item -LiteralPath $path).VersionInfo.FileVersion.Trim()
+ if($Installer){
+   if($actual -ne $Version -and $actual -ne "$Version.0"){throw 'Installer version mismatch'}
+   if([IO.Path]::GetFileName($path) -ne "Fynvi-$Version-Setup.exe"){throw 'Unexpected installer filename'}
+   $domain="Fynvi/installer/$Version/"
+ } else {
+   if($actual -ne $Version){throw 'Version mismatch'}
+   $domain="Luma/$Version/"
+ }
+ $payload=[byte[]]([Text.Encoding]::ASCII.GetBytes($domain)+[IO.File]::ReadAllBytes($path))
  [IO.File]::WriteAllBytes("$path.sig",$rsa.SignData($payload,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1))
 } finally {$rsa.Dispose()}

@@ -27,10 +27,8 @@ fn write(api: &Api, v: &Value) -> Res<()> {
     let b =
         session::protect(v.to_string().into_bytes(), true).ok_or("Windows encryption failed")?;
     let file = path(api);
-    let tmp = file.with_extension("tmp");
     fs::create_dir_all(hub::root())
-        .and_then(|_| fs::write(&tmp, b))
-        .and_then(|_| fs::rename(tmp, file))
+        .and_then(|_| session::atomic_write(&file, &b))
         .map_err(|_| "Could not save connection".into())
 }
 fn valid(s: &str) -> bool {
@@ -464,49 +462,43 @@ fn ids(item: &Value) -> Value {
 pub fn scrobble(api: Api, item: Value) -> Sender<(bool, f64)> {
     let (tx, rx) = channel::<(bool, f64)>();
     thread::spawn(move || {
-        if rx
-            .recv()
-            .map(|first| {
-                let Ok(full) = api.get(&format!(
-                    "/Users/{}/Items/{}",
-                    api.user,
-                    enc(txt(&item, "Id"))
-                )) else {
-                    return;
-                };
-                let mut body = json!({});
-                let key = match txt(&full, "Type") {
-                    "Movie" => "movie",
-                    "Episode" => "episode",
-                    _ => return,
-                };
-                let provider = ids(&full);
-                if provider == json!({}) {
-                    return;
+        let _ = rx.recv().map(|first| {
+            let Ok(full) = api.get(&format!(
+                "/Users/{}/Items/{}",
+                api.user,
+                enc(txt(&item, "Id"))
+            )) else {
+                return;
+            };
+            let mut body = json!({});
+            let key = match txt(&full, "Type") {
+                "Movie" => "movie",
+                "Episode" => "episode",
+                _ => return,
+            };
+            let provider = ids(&full);
+            if provider == json!({}) {
+                return;
+            }
+            body[key] = json!({"ids":provider});
+            let mut previous = None;
+            for (paused, p) in std::iter::once(first).chain(rx.iter()) {
+                body["progress"] = json!(p.clamp(0., 100.));
+                if previous != Some(paused) {
+                    let _ = trakt(
+                        &api,
+                        if paused {
+                            "/scrobble/pause"
+                        } else {
+                            "/scrobble/start"
+                        },
+                        Some(body.clone()),
+                    );
+                    previous = Some(paused);
                 }
-                body[key] = json!({"ids":provider});
-                let mut previous = None;
-                for (paused, p) in std::iter::once(first).chain(rx.iter()) {
-                    body["progress"] = json!(p.clamp(0., 100.));
-                    if previous != Some(paused) {
-                        let _ = trakt(
-                            &api,
-                            if paused {
-                                "/scrobble/pause"
-                            } else {
-                                "/scrobble/start"
-                            },
-                            Some(body.clone()),
-                        );
-                        previous = Some(paused);
-                    }
-                }
-                let _ = trakt(&api, "/scrobble/stop", Some(body));
-            })
-            .is_err()
-        {
-            return;
-        }
+            }
+            let _ = trakt(&api, "/scrobble/stop", Some(body));
+        });
     });
     tx
 }

@@ -95,7 +95,7 @@ fn negotiate(api: &Api, id: &str, info: &Value, direct: bool, remux: bool) -> Re
     }
     Err("Jellyfin did not offer a compatible playback source".into())
 }
-fn playback_info(api: &Api, id: &str, direct: bool, remux: bool) -> Res<Media> {
+fn playback_info(api: &Api, id: &str, start: i64, direct: bool, remux: bool) -> Res<Media> {
     let profile = json!({
         "Name":"Fynvi","MaxStreamingBitrate":120000000,"MaxStaticBitrate":200000000,
         "DirectPlayProfiles":[{"Type":"Video","Container":"mkv,mp4,mov,avi,ts,mpegts,webm,m4v,mpg,mpeg,asf,wmv,flv,ogv","VideoCodec":"h264,hevc,av1,vp9,vp8,mpeg2video,mpeg4,vc1,wmv3,theora","AudioCodec":"aac,ac3,eac3,dts,truehd,flac,mp3,opus,vorbis,pcm_s16le,pcm_s24le,alac"}],
@@ -103,7 +103,7 @@ fn playback_info(api: &Api, id: &str, direct: bool, remux: bool) -> Res<Media> {
         "SubtitleProfiles":[{"Format":"srt","Method":"External"},{"Format":"ass","Method":"Embed"},{"Format":"ssa","Method":"Embed"},{"Format":"subrip","Method":"Embed"},{"Format":"pgssub","Method":"Embed"},{"Format":"vtt","Method":"External"}]
     });
     let info: Value = serde_json::from_slice(&api.raw(&format!("/Items/{id}/PlaybackInfo?UserId={}", enc(&api.user)), Some(json!({
-        "UserId":api.user,"StartTimeTicks":0,"IsPlayback":true,"EnableDirectPlay":direct,"EnableDirectStream":remux,"EnableTranscoding":true,
+        "UserId":api.user,"StartTimeTicks":start.max(0),"IsPlayback":true,"EnableDirectPlay":direct,"EnableDirectStream":remux,"EnableTranscoding":true,
         "AllowVideoStreamCopy":remux,"AllowAudioStreamCopy":remux,"DeviceProfile":profile
     })))?).map_err(|_|"Invalid playback information")?;
     negotiate(api, id, &info, direct, remux)
@@ -186,6 +186,9 @@ impl Reports {
     }
 }
 static ACTIVE_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn reports_pending() -> bool {
+    ACTIVE_REPORTS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
 pub fn drain_on_exit() {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while ACTIVE_REPORTS.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -246,6 +249,7 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
             "Fynvi playback runtime is unavailable. Rerun the Fynvi installer to repair it.".into(),
         );
     }
+    let _playing = progress_sync::begin(&api, txt(&item, "Id"));
     let id = enc(txt(&item, "Id"));
     let mut last = "No playable media source".to_owned();
     let mut previous = String::new();
@@ -256,7 +260,7 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
         {
             return Ok(());
         }
-        let media = match playback_info(&api, &id, direct, remux) {
+        let media = match playback_info(&api, &id, start, direct, remux) {
             Ok(media) => media,
             Err(e) => {
                 last = e;
@@ -287,6 +291,8 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
                 .into(),
             ));
         }
+        let ack = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(start.max(0)));
+        let worker_ack = ack.clone();
         ACTIVE_REPORTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         thread::spawn(move || {
             struct Worker;
@@ -298,10 +304,15 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
             let _worker = Worker;
             while let Some((action, pos, paused)) = worker.next() {
                 let data = json!({"ItemId":i,"MediaSourceId":s,"PlaySessionId":session,"PositionTicks":pos,"IsPaused":paused,"PlayMethod":method,"CanSeek":true});
-                if a.raw(&format!("/Sessions/Playing{action}"), Some(data))
-                    .is_err()
-                    && action == "/Stopped"
-                {
+                let result = a.raw(&format!("/Sessions/Playing{action}"), Some(data));
+                if result.is_ok() {
+                    worker_ack.store(pos, std::sync::atomic::Ordering::Release);
+                    if action == "/Stopped" {
+                        progress_sync::clear(&a, &session);
+                    } else {
+                        progress_sync::acknowledged(&a, &session, pos);
+                    }
+                } else if action == "/Stopped" {
                     crate::diagnostics::event("playback_sync_failed");
                     if let Some(tx) = &notify {
                         let _ = tx.send(Msg::SyncFailed);
@@ -321,6 +332,13 @@ pub fn play(api: Api, item: Value, start: i64, port: Option<deck::Port>) -> Res<
                 |a, p, b| {
                     if a.is_empty() {
                         loaded.set(true);
+                    }
+                    if a == "/Stopped" {
+                        progress_sync::save(
+                            &api,
+                            json!({"ItemId":txt(&item,"Id"),"MediaSourceId":media.source,"PlaySessionId":media.session,"PositionTicks":p,"IsPaused":b,"PlayMethod":method,"CanSeek":true}),
+                            ack.load(std::sync::atomic::Ordering::Acquire),
+                        );
                     }
                     reports.push((a, p, b));
                 },

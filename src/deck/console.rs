@@ -313,10 +313,9 @@ impl Deck {
             let sleep = self.controls.sleep.map_or("Off".into(), |t| {
                 format!(
                     "{} min",
-                    (t.saturating_duration_since(std::time::Instant::now())
+                    t.saturating_duration_since(std::time::Instant::now())
                         .as_secs()
-                        + 59)
-                        / 60
+                        .div_ceil(60)
                 )
             });
             let mut v = vec![
@@ -683,8 +682,7 @@ impl Deck {
         let d = Brush(mem);
         let m = (self.pointer.0 - x, self.pointer.1 - y);
         d.panel([0, 0, a, b], style::palette().1, 0);
-        style::glass(&d, [1, 1, a - 2, b - 2], style::GLASS_CORNER, false);
-        d.wash([2, 2, a - 4, 61], 0x141095aa, 0x001095aa, false);
+        style::frosted_sheet(&d, [1, 1, a - 2, b - 2], style::GLASS_CORNER);
         let half = (a - 60) / 3;
         for (i, name) in ["Audio", "Subtitles", "Tools"].iter().enumerate() {
             let active = if self.console.tools {
@@ -920,7 +918,7 @@ impl Deck {
         let mini = a < 880;
         let pt = (self.pointer.0 - x, self.pointer.1 - top);
         d.panel([0, 0, a, BAR], style::palette().1, 0);
-        style::glass(&d, [0, 0, a, BAR], 40, false);
+        glass::optical_sheet(&d, [0, 0, a, BAR], 40, false);
 
         let duration = self.duration.max(1);
         let seeking = self.console.drag == 2;
@@ -1090,6 +1088,16 @@ impl Deck {
                 true,
             );
         }
+        if mini && !changing {
+            let caption = if hovering {
+                format!("Seek to {}", clock(time))
+            } else if let Some(hint) = hint {
+                hint.to_owned()
+            } else {
+                format!("{} / {}", clock(self.pos), clock(self.duration))
+            };
+            d.label([12, 77, a - 24, 20], &caption, 12, DIM, false, true);
+        }
         if floating {
             let hash = frame_hash(self.console.bar.as_mut().unwrap(), a, BAR)
                 ^ if style::opaque() { 1 } else { 0 };
@@ -1156,11 +1164,7 @@ impl Deck {
                 // smoked glass a fine stationary grain, with more light at the rim.
                 let mut seed = 71u32;
                 for y in 0..BAR {
-                    let base = if style::opaque() {
-                        255
-                    } else {
-                        148 + 57 * y as u32 / BAR as u32
-                    };
+                    let base = glass::optical_video_alpha(y, BAR);
                     for (x, pixel) in self
                         .console
                         .bar
@@ -1206,7 +1210,11 @@ impl Deck {
                             alpha
                         };
                         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        let grain = if peak < 84 { seed >> 31 } else { 0 };
+                        let grain = if !style::opaque() && peak < 84 {
+                            seed >> 31
+                        } else {
+                            0
+                        };
                         let channel = |n: u32| ((((c >> n) & 255) + grain) * alpha + 127) / 255;
                         *pixel = alpha << 24 | channel(16) << 16 | channel(8) << 8 | channel(0);
                     }

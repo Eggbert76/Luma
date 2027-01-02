@@ -2,7 +2,7 @@ name: Windows build
 
 on:
   push:
-    branches: [main, release/3.2.0]
+    branches: [main, "release/**"]
   pull_request:
   workflow_dispatch:
 
@@ -17,10 +17,12 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
       - name: Formatting
         run: cargo fmt --check
+      - name: Clippy diagnostics
+        run: cargo clippy --workspace --locked --all-targets
       - name: Compile release
         shell: pwsh
         run: .\build-release.ps1
@@ -31,7 +33,7 @@ jobs:
       - name: Run tests without external playback runtimes
         shell: pwsh
         run: |
-          foreach ($test in @('server::paths','server::separate_rows','web::server_path','ui::title_fields','deck::metadata','context::resume_update_only_writes_position','player::playback_negotiation','activity::sessions_filter_and_progress','activity::ignores_closed_or_old_refresh','activity::authenticated_activity_requests','update::public_release_status','server::auth_and_ipv6_fixture','server::cancelled_requests','player::progress_mailbox','player::progress_mailbox_stalled_worker','diagnostics::export_allowlist','ui::scroll_response','frame_clock::cadence_skips_missed_frames','frame_clock::timer_arms_and_releases_when_idle','preview::tests::preview_timeout_is_recoverable','deck::overlay::dock_layout','deck::overlay::dock_commands','hub::rebrand_profile_root','deck::overlay::header_transparency')) {
+          foreach ($test in @('server::foundation_request_permit_limit','server::foundation_home_requires_complete_rows','session::foundation_atomic_write_overwrites','ui::foundation_compact_resume_layout','progress_sync::foundation_progress_conflict_guard','update::foundation_installer_signature','update::update_assets','hub::artwork_revision_and_remote_safety','server::paths','server::separate_rows','web::server_path','ui::title_fields','deck::metadata','context::resume_update_only_writes_position','player::playback_negotiation','activity::sessions_filter_and_progress','activity::ignores_closed_or_old_refresh','activity::authenticated_activity_requests','update::public_release_status','server::auth_and_ipv6_fixture','server::cancelled_requests','player::progress_mailbox','player::progress_mailbox_stalled_worker','diagnostics::export_allowlist','ui::scroll_response','frame_clock::cadence_skips_missed_frames','frame_clock::timer_arms_and_releases_when_idle','preview::tests::preview_timeout_is_recoverable','deck::overlay::dock_layout','deck::overlay::dock_commands','hub::rebrand_profile_root','deck::overlay::header_transparency')) {
             cargo test --release --locked $test -- --exact
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -42,21 +44,19 @@ jobs:
         shell: pwsh
         run: |
           $env:LUMA_TEST_MANAGED_RUNTIME = '1'
-          foreach ($test in @('runtime::managed_setup_command','player::player_load','check::mock_server','check::playback_fallback','check::embedded_video')) {
-            cargo test --release --locked $test -- --exact
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          cargo test --workspace --release --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows installer
         shell: pwsh
         run: .\installer.ps1
       - name: Test machine-wide installation and uninstall
         shell: pwsh
         run: |
-          $setup = (Get-Item outputs/Fynvi-4.1.3-Setup.exe).FullName
+          $setup = (Get-Item outputs/Fynvi-4.4.0-Setup.exe).FullName
           $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
           $app = Join-Path $env:ProgramFiles 'Fynvi'
-          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.1.3') { throw 'Wrong installed version' }
+          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.4.0') { throw 'Wrong installed version' }
           if ((Get-FileHash (Join-Path $app 'libmpv-2.dll')).Hash -ne '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A') { throw 'Playback engine mismatch' }
           if ((Get-FileHash (Join-Path $app 'WebView2Loader.dll')).Hash -ne '462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF') { throw 'WebView2 loader mismatch' }
           $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru

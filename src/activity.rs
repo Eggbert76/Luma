@@ -166,6 +166,7 @@ impl Ui {
         for edit in self.edits {
             ShowWindow(edit, SW_HIDE);
         }
+        style::matte_canvas(d, [0, 0, width, height], false);
         let x = (width / 28).clamp(28, 90);
         let span = width - x * 2;
         self.icon_button(d, [x, 17, 44, 44], 0xe72b, Act::Back);
@@ -199,7 +200,7 @@ impl Ui {
             false,
         );
         if !self.activity.error.is_empty() {
-            d.panel([x, 188, span, 100], PANEL, 18);
+            style::matte(d, [x, 188, span, 100], style::CARD_CORNER, false);
             d.label(
                 [x + 20, 198, span - 40, 35],
                 "Unable to load server activity",
@@ -245,7 +246,7 @@ impl Ui {
         let cw = (span - gap * 2) / 3;
         for (i, (value, label)) in metrics.into_iter().enumerate() {
             let a = x + i as i32 * (cw + gap);
-            d.panel([a, 192, cw, 84], PANEL, 16);
+            style::matte(d, [a, 192, cw, 84], style::CARD_CORNER, false);
             d.label(
                 [a + 18, 198, cw - 36, 43],
                 &value.to_string(),
@@ -258,7 +259,7 @@ impl Ui {
         }
         let y = 294;
         if count == 0 {
-            d.panel([x, y, span, 112], PANEL, 18);
+            style::matte(d, [x, y, span, 112], style::CARD_CORNER, false);
             d.label(
                 [x + 20, y + 14, span - 40, 42],
                 "Nothing playing right now",
@@ -294,7 +295,7 @@ impl Ui {
             let a = x + (i % cols) as i32 * (cw + gap);
             let b = y + (i / cols) as i32 * row;
             let badge = if s.paused { "Paused" } else { "Playing" };
-            d.panel([a, b, cw, row - 12], PANEL, 16);
+            style::matte(d, [a, b, cw, row - 12], style::CARD_CORNER, false);
             d.panel(
                 [a + 14, b + 16, 7, 7],
                 if s.paused { DIM } else { accent() },
@@ -464,9 +465,11 @@ fn authenticated_activity_requests() {
 }
 #[test]
 fn ignores_closed_or_old_refresh() {
-    let mut a = Activity::default();
-    a.open = true;
-    a.pending = true;
+    let mut a = Activity {
+        open: true,
+        pending: true,
+        ..Default::default()
+    };
     let old = a.serial;
     a.close();
     a.open = true;
@@ -510,7 +513,7 @@ impl Ui {
         self.hits.clear();
         self.hits.push(([0, 77, w, h - 77], Act::Back));
         self.hits.push(([0, 0, w, 76], Act::Back));
-        style::frost(d, [x, y, pw, ph], style::GLASS_CORNER);
+        style::frosted(d, [x, y, pw, ph], style::GLASS_CORNER);
         d.label(
             [x + 19, y + 8, pw - 108, 32],
             "Server activity",

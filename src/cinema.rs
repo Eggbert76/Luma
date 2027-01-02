@@ -218,6 +218,24 @@ impl Ui {
                         }
                     }
                 }
+                let selected = self
+                    .stack
+                    .last()
+                    .and_then(|(page, _)| match page {
+                        Page::Browse(n, ..) => Some(txt(&self.hub.config["library"][n], k)),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                let index = values
+                    .iter()
+                    .position(|value| value == selected)
+                    .or_else(|| {
+                        FIELDS
+                            .iter()
+                            .find(|f| f.0 == k)
+                            .and_then(|f| values.iter().position(|v| v == f.2))
+                    })
+                    .unwrap_or(0);
                 self.choices(
                     values
                         .into_iter()
@@ -232,7 +250,8 @@ impl Ui {
                             )
                         })
                         .collect(),
-                )
+                );
+                self.select_choice(index);
             }
         }
     }
@@ -265,16 +284,16 @@ impl Ui {
             })
             .count();
         let right = x + width;
-        let w = if count == 0 { 108 } else { 130 };
+        let w = if count == 0 { 112 } else { 142 };
         let r = [right - w, y + 3, w, 36];
-        let open = self.hub.ctx.popup.is_some();
-        style::glass(d, r, style::SMALL_CORNER, open || inside(r, self.mouse));
+        let open = self.filter_popup_open();
+        style::optical(d, r, style::SMALL_CORNER, open || inside(r, self.mouse));
         let ink = if count > 0 { accent() } else { FG };
         d.glyph([r[0] + 8, r[1], 24, 36], 0xe71c, 15, ink);
         let label = if count == 0 {
             "Filter".to_owned()
         } else {
-            format!("Filter · {count}")
+            format!("Filter ({count})")
         };
         d.label([r[0] + 32, r[1], w - 58, 36], &label, 16, ink, true, true);
         d.glyph(

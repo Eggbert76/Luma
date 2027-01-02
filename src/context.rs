@@ -54,6 +54,7 @@ pub struct Seasons {
     anchor: Box4,
     opened: std::time::Instant,
     focus: usize,
+    selected_choice: Option<usize>,
     first: usize,
     rows: Vec<Box4>,
     wheel: i32,
@@ -127,7 +128,7 @@ impl Seasons {
                 32,
             );
         }
-        style::frost(d, [x, y, width, height], style::GLASS_CORNER);
+        style::frosted(d, [x, y, width, height], style::GLASS_CORNER);
         self.rows.clear();
         for (slot, &(number, episodes)) in
             self.entries.iter().skip(self.first).take(count).enumerate()
@@ -165,14 +166,30 @@ impl Seasons {
                 } else {
                     0
                 };
+                if let Some((name, value)) = label.split_once("    ·    ") {
+                    d.label([x + 18, r[1], 110, r[3]], name, 15, FG, true, false);
+                    d.label(
+                        [x + 132, r[1], width - 160, r[3]],
+                        value,
+                        15,
+                        if hot { FG } else { DIM },
+                        false,
+                        false,
+                    );
+                    d.glyph([x + width - 28, r[1], 18, r[3]], 0xe76c, 11, DIM);
+                    continue;
+                }
                 d.label(
-                    [x + 18 + pad, r[1], width - 36 - pad, r[3]],
+                    [x + 18 + pad, r[1], width - 62 - pad, r[3]],
                     label,
                     if w >= 2100 { 19 } else { 16 },
                     if hot { accent() } else { FG },
                     hot,
                     false,
                 );
+                if self.selected_choice == Some(self.first + slot) {
+                    d.glyph([x + width - 42, r[1], 28, r[3]], 0xe73e, 16, accent());
+                }
                 continue;
             }
             if active {
@@ -330,10 +347,31 @@ impl Ui {
             ],
             opened: std::time::Instant::now(),
             focus: 0,
+            selected_choice: None,
             first: 0,
             rows: vec![],
             wheel: 0,
         }));
+    }
+    #[cfg(test)]
+    pub(crate) fn popup_row(&self, index: usize) -> Option<Box4> {
+        match &self.hub.ctx.popup {
+            Some(Popup::Seasons(m)) => index
+                .checked_sub(m.first)
+                .and_then(|i| m.rows.get(i))
+                .copied(),
+            _ => None,
+        }
+    }
+    pub(crate) fn filter_popup_open(&self) -> bool {
+        matches!(&self.hub.ctx.popup, Some(Popup::Seasons(m)) if m.choices.iter().any(|(_, a)| matches!(a, Act::Pick("clear") | Act::Filter(..))))
+    }
+    pub(crate) fn select_choice(&mut self, index: usize) {
+        if let Some(Popup::Seasons(m)) = self.hub.ctx.popup.as_mut() {
+            m.focus = index.min(m.entries.len().saturating_sub(1));
+            m.first = m.focus;
+            m.selected_choice = Some(m.focus);
+        }
     }
     pub fn popup_moving(&self) -> bool {
         !style::reduced()
@@ -357,6 +395,7 @@ impl Ui {
             anchor: [0; 4],
             opened: std::time::Instant::now(),
             focus,
+            selected_choice: None,
             first: 0,
             rows: vec![],
             wheel: 0,
@@ -407,7 +446,7 @@ impl Ui {
             style::mix(style::palette().2, FG, 23),
             26,
         );
-        style::frost(d, [x, y, a, b], style::GLASS_CORNER);
+        style::frosted(d, [x, y, a, b], style::GLASS_CORNER);
         d.label(
             [x + 20, y + 6, a - 40, 40],
             &title(&m.item),
@@ -446,7 +485,7 @@ impl Ui {
         if let Some(Popup::Seasons(menu)) = self.hub.ctx.popup.as_mut() {
             let last = menu.entries.len() - 1;
             if message == WM_KEYDOWN
-                && matches!(key, 27 | 37)
+                && key == 37
                 && matches!(menu.choices.first(), Some((_, Act::Filter(..))))
             {
                 self.action(Act::Pick("filters"));
@@ -520,7 +559,7 @@ impl Ui {
                 self.key_focus = self
                     .hits
                     .iter()
-                    .find(|(_, a)| matches!(a, Act::Season))
+                    .find(|(_, a)| matches!(a, Act::Season | Act::Pick("filters")))
                     .map(|(r, _)| *r);
             }
             return true;

@@ -14,6 +14,7 @@ use windows_sys::Win32::{
 mod cache;
 mod diagnostics;
 mod player;
+mod progress_sync;
 mod server;
 use server::*;
 fn w(s: &str) -> Vec<u16> {

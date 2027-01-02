@@ -27,7 +27,7 @@ Fynvi (formerly Luma) brings a responsive, cinematic library and an integrated d
 - Five themes, a responsive settings hub, reduced motion, monitor-aware high-refresh scrolling, GPU presentation where supported, optional Seerr integration and Discord Rich Presence.
 - Live server playback activity with playback method and progress, plus embedded Jellyfin administration for administrators.
 
-![Fynvi 3.1 floating playback console with seek, volume and subtitle controls](docs/player.png)
+![Fynvi floating playback console with seek, volume and subtitle controls](docs/player.png)
 
 Screenshots use fictional demonstration data and original placeholder artwork. No films, television episodes or recordings are distributed.
 
@@ -45,6 +45,8 @@ Fynvi 4.1 adds native Seerr discovery and requests, Trakt watchlists and scrobbl
 The installer is not Authenticode-signed, so Windows may show a publisher or reputation warning. Fynvi prefers Direct Play, then negotiates remux or HLS transcoding with Jellyfin when necessary. Transcoding availability depends on server settings. Some subtitle formats and HDR configurations may require additional work.
 
 ## Reliability and privacy
+
+Fynvi 4.3 refines the library typography, episode details, filter popovers, compact playback console and settings layout. 4.3.1 introduces three consistent materials: Optical Glass for floating controls, Frosted Surface for popovers, and Matte Surface for text-heavy content. 4.4 restores quieter 4.2-inspired controls while retaining frosted and matte surfaces, removes the CPU optical refraction pass, retries missing artwork and distinguishes failed library requests from empty results. The 4.2 foundation adds bounded networking, atomic profile writes and independently verified publisher signatures for in-app updates.
 
 Version 2.3 adds cancellable navigation, expired-session recovery, connection testing, bracketed IPv6 support, keyboard focus navigation and bounded playback reporting. Bare server names default to HTTPS; use explicit HTTP for a trusted local server. The optional Windows proxy setting applies to Jellyfin API requests. Playback uses its own network engine. Diagnostic logs are local, allowlisted and exported only on request. Full screen-reader support remains planned.
 

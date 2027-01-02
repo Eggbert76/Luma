@@ -471,6 +471,11 @@ impl Preview {
         !self.id.is_empty()
     }
 }
+impl Preview {
+    pub fn ended(&self) -> bool {
+        self.end.is_some() || self.failed
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,10 +615,5 @@ mod tests {
         preview.select(&json!({"Id":"other"}));
         assert!(cancelled.load(Ordering::Relaxed));
         assert!(!preview.available);
-    }
-}
-impl Preview {
-    pub fn ended(&self) -> bool {
-        self.end.is_some() || self.failed
     }
 }

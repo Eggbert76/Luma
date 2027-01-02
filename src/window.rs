@@ -331,6 +331,8 @@ pub unsafe fn launch() {
         hits: vec![],
         art: Default::default(),
         art_fades: Default::default(),
+        art_retry: Default::default(),
+        art_retry_visible: None,
         gen: 0,
         jobs: 0,
         sky: Image::dusk(),

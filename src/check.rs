@@ -62,6 +62,7 @@ fn mock(embedded: bool, fallback: bool) {
                 }
                 "/Items" if hdr.contains("SortBy=Random") => br#"{"Items":[{"Id":"older","Name":"Archive","Type":"Series"}]}"#.to_vec(),
                 "/Items" => br#"{"Items":[{"Id":"movie","Name":"Test","Type":"Movie"}]}"#.to_vec(),
+                "/UserItems/Resume" | "/Shows/NextUp" => br#"{"Items":[],"TotalRecordCount":0,"StartIndex":0}"#.to_vec(),
                 "/Users/usr/Items/movie"=>br#"{"Id":"movie","Name":"Test","Type":"Movie","People":[{"Id":"person","Name":"Actor"}]}"#.to_vec(),
                 "/Items/movie/Similar"=>br#"{"Items":[{"Id":"other","Name":"Other","Type":"Movie"}]}"#.to_vec(),
                 "/Users/usr/FavoriteItems/movie"=>br#"{}"#.to_vec(),
@@ -255,6 +256,16 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
         .iter()
         .any(|(_, a)| matches!(a, Act::Pick("profiles"))));
     assert_eq!(read(u.edits[0]), "");
+    // A failed request must release its in-flight slot, not leave a permanent placeholder.
+    let missing = "/Items/fixture/Images/Primary".to_owned();
+    u.art.insert(missing.clone(), None);
+    u.jobs += 1;
+    u.tx.send(Msg::Art(u.gen, missing.clone(), vec![])).unwrap();
+    u.poll();
+    assert!(
+        !u.art.contains_key(&missing),
+        "failed artwork must not remain in the in-flight cache"
+    );
     // Cancellation must not let a late Home response repopulate the UI.
     u.api = Some(Api {
         base: "https://fixture.invalid".into(),
@@ -626,10 +637,11 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     u.popup_input(WM_KEYDOWN, 13, (0, 0));
     u.render(&Brush(mem), 936, 555);
     assert!(u.hub.ctx.popup.is_some());
-    u.popup_input(WM_KEYDOWN, 27, (0, 0));
+    u.popup_input(WM_KEYDOWN, 37, (0, 0));
     u.render(&Brush(mem), 936, 555);
-    assert!(u.hub.ctx.popup.is_some());
+    assert!(u.filter_popup_open());
     u.popup_input(WM_KEYDOWN, 27, (0, 0));
+    assert!(u.hub.ctx.popup.is_none());
     u.stack = original_stack;
     u.action(Act::Settings);
     u.render(&Brush(mem), 936, 552);
@@ -860,6 +872,29 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
         .hits
         .iter()
         .any(|(_, a)| matches!(a,Act::Now(v) if v["Name"]=="Pilot")));
+    u.render(&Brush(mem), 880, 500);
+    let buttons: Vec<_> = u
+        .hits
+        .iter()
+        .filter(|(_, act)| {
+            matches!(
+                act,
+                Act::Tab(_) | Act::Season | Act::SaveTitle | Act::Favourite
+            )
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    for (i, a) in buttons.iter().enumerate() {
+        for b in &buttons[i + 1..] {
+            assert!(
+                a[0] + a[2] <= b[0]
+                    || b[0] + b[2] <= a[0]
+                    || a[1] + a[3] <= b[1]
+                    || b[1] + b[3] <= a[1],
+                "{a:?} overlaps {b:?}"
+            );
+        }
+    }
     u.action(Act::Season);
     u.render(&Brush(mem), 936, 555);
     assert!(u.hub.ctx.popup.is_some());
@@ -869,16 +904,11 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.hub.ctx.popup.is_none());
     u.action(Act::Season);
     u.render(&Brush(mem), 936, 555);
-    let button = u
-        .hits
-        .iter()
-        .find(|(_, a)| matches!(a, Act::Season))
-        .unwrap()
-        .0;
+    let second = u.popup_row(1).unwrap();
     u.popup_input(
         WM_LBUTTONUP,
         0,
-        (button[0] + 50, button[1] + button[3] + 8 + 8 + 42 + 18),
+        (second[0] + second[2] / 2, second[1] + second[3] / 2),
     );
     assert_eq!(u.hub.season, 2);
     u.render(&Brush(mem), 936, 555);
@@ -957,8 +987,20 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.spotlight.is_none() && !u.preview.selected());
     assert!(!u.hits.iter().any(|(_, a)| matches!(a, Act::Trailer)));
     u.action(Act::Info(json!({"Type":"Episode","Id":"e15","Name":"Signal","SeriesId":"sample","SeriesName":"Example","ParentIndexNumber":8,"IndexNumber":15})));
-    u.render(&Brush(mem), 1180, 774);
-    assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::ViewSeason)));
+    u.hub.fx.transition = None;
+    for (width, height) in [(880, 500), (936, 555), (1180, 774), (3440, 1440)] {
+        u.render(&Brush(mem), width, height);
+        let season = u
+            .hits
+            .iter()
+            .find(|(_, a)| matches!(a, Act::ViewSeason))
+            .unwrap()
+            .0;
+        assert!(season[0] + season[2] <= width && season[1] + season[3] <= height);
+        if std::env::var_os("LUMA_PREVIEW").is_some() {
+            dump(mem, width, height, "episode-refined");
+        }
+    }
     u.action(Act::ViewSeason);
     assert_eq!(u.hub.season, 8);
     let mut eps = vec![json!({"Id":"old","ParentIndexNumber":1})];

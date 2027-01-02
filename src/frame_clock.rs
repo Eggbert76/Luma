@@ -18,8 +18,10 @@ unsafe fn refresh_rate(h: HWND) -> u32 {
         &mut info.monitorInfo,
     ) != 0
     {
-        let mut mode = DEVMODEW::default();
-        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
         if EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 {
             return mode.dmDisplayFrequency;
         }

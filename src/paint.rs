@@ -231,12 +231,53 @@ impl Brush {
         SelectObject(self.0, prev);
         SetDCBrushColor(self.0, old_colour);
     }
+    pub unsafe fn paragraph(&self, [x, y, width, height]: Box4, text: &str, size: i32, color: u32) {
+        let line = size + 6;
+        let rows = (height / line).max(1);
+        let words: Vec<_> = text.split_whitespace().collect();
+        let mut first = 0;
+        for row in 0..rows {
+            if first >= words.len() {
+                break;
+            }
+            let mut end = first + 1;
+            if row == rows - 1 {
+                end = words.len();
+            } else {
+                while end < words.len()
+                    && self.label_width(&words[first..=end].join(" "), size, false) <= width
+                {
+                    end += 1;
+                }
+            }
+            self.label(
+                [x, y + row * line, width, line.min(height - row * line)],
+                &words[first..end].join(" "),
+                size,
+                color,
+                false,
+                false,
+            );
+            first = end;
+        }
+    }
     pub unsafe fn label_width(&self, text: &str, size: i32, bold: bool) -> i32 {
-        let old = SelectObject(self.0, label_font(size, bold));
+        let dc = if self.0.is_null() {
+            GetDC(null_mut())
+        } else {
+            self.0
+        };
+        if dc.is_null() {
+            return text.chars().count() as i32 * size / 2;
+        }
+        let old = SelectObject(dc, label_font(size, bold));
         let text = w(text);
         let mut extent = SIZE::default();
-        GetTextExtentPoint32W(self.0, text.as_ptr(), text.len() as i32 - 1, &mut extent);
-        SelectObject(self.0, old);
+        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut extent);
+        SelectObject(dc, old);
+        if self.0.is_null() {
+            ReleaseDC(null_mut(), dc);
+        }
         extent.cx
     }
     pub unsafe fn label(
@@ -605,7 +646,7 @@ impl Image {
                     22. + 105. * glow + 48. * y,
                     50. + 182. * glow + 100. * y,
                 ];
-                if seed % 1831 == 0 && y < 0.53 {
+                if seed.is_multiple_of(1831) && y < 0.53 {
                     col = [192., 228., 252.]
                 }
                 if d < 0.149 {

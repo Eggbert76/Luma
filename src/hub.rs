@@ -43,7 +43,7 @@ fn rebrand_profile_root() {
     assert_eq!(alpha_root(base), base.join("Fynvi Alpha"));
 }
 pub fn key(a: &Api) -> String {
-    hash(&(a.base.as_str(), a.user.as_str()))
+    hash((a.base.as_str(), a.user.as_str()))
 }
 pub(crate) fn hash(v: impl Hash) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -204,7 +204,10 @@ pub fn artwork(api: &Api, path: &str) -> Vec<u8> {
             let _ = fs::rename(&tmp, &file);
         }
         static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+        if WRITES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(64)
+        {
             let mut files: Vec<_> = fs::read_dir(dir)
                 .into_iter()
                 .flatten()
@@ -228,6 +231,12 @@ pub fn artwork(api: &Api, path: &str) -> Vec<u8> {
         }
     }
     bytes
+}
+// A positive disk entry which cannot be decoded should not poison future retries.
+pub fn invalidate_artwork(api: &Api, path: &str) {
+    if !cfg!(test) {
+        let _ = fs::remove_file(root().join("Artwork").join(key(api)).join(hash(path)));
+    }
 }
 #[test]
 fn recent_detail_limit() {
@@ -305,6 +314,8 @@ impl Hub {
         let data = self.data.take();
         if data["item"]["Id"].is_string()
             && data["similar"].is_array()
+            && data["episodes_error"].is_null()
+            && data["item_error"].is_null()
             && data["episodes"].as_array().is_none_or(|e| e.len() <= 600)
         {
             self.recent_details
@@ -319,7 +330,10 @@ impl Hub {
     pub fn save(&self) {
         if !cfg!(test) {
             let _ = fs::create_dir_all(root());
-            let _ = fs::write(root().join("options.json"), self.config.to_string());
+            let _ = session::atomic_write(
+                &root().join("options.json"),
+                self.config.to_string().as_bytes(),
+            );
         }
     }
     pub fn enabled(&self, k: &str) -> bool {
@@ -346,26 +360,48 @@ impl Hub {
 pub fn detail(api: &Api, v: &Value) -> Value {
     let id = enc(txt(v, "Id"));
     let u = &api.user;
-    let item = api
+    let loaded = api
         .get(&format!("/Users/{u}/Items/{id}"))
         .or_else(|_| api.get(&format!("/Items/{id}?UserId={u}")))
         .ok()
-        .filter(|d| d["Id"].is_string())
-        .unwrap_or_else(|| v.clone());
-    let mut result = json!({"item":item});
-    if txt(v, "Type") == "Series" {
-        result["episodes"] = json!(api.list(&format!(
-            "/Shows/{id}/Episodes?UserId={u}&IsMissing=false&Fields=Overview,MediaStreams"
-        )));
+        .filter(|d| d["Id"].is_string());
+    let mut result = json!({"item":loaded.as_ref().unwrap_or(v)});
+    if loaded.is_none() {
+        result["item_error"] = json!("Could not load full title details.");
     }
-    if txt(v, "Type") == "Person" {
-        result["similar"]=json!(api.list(&format!("/Items?PersonIds={id}&Recursive=true&UserId={u}&IncludeItemTypes=Movie,Series&EnableUserData=true&Fields=Overview,Genres,ItemCounts&Limit=60")));
+    if txt(v, "Type") == "Series" {
+        match api.list_checked(&format!(
+            "/Shows/{id}/Episodes?UserId={u}&IsMissing=false&Fields=Overview,MediaStreams"
+        )) {
+            Ok(items) => result["episodes"] = json!(items),
+            Err(_) => result["episodes_error"] = json!("Could not load episodes."),
+        }
+    }
+    let similar = if txt(v, "Type") == "Person" {
+        api.list_checked(&format!("/Items?PersonIds={id}&Recursive=true&UserId={u}&IncludeItemTypes=Movie,Series&EnableUserData=true&Fields=Overview,Genres,ItemCounts&Limit=60"))
     } else {
-        result["similar"] = json!(api.list(&format!(
+        api.list_checked(&format!(
             "/Items/{id}/Similar?UserId={u}&EnableUserData=true&Fields=Overview,Genres,ItemCounts,MediaStreams&Limit=24"
-        )));
+        ))
+    };
+    match similar {
+        Ok(items) => result["similar"] = json!(items),
+        Err(_) => result["similar_error"] = json!("Could not load related titles."),
     }
     result
+}
+
+#[test]
+fn refinement_detail_failure_is_not_empty() {
+    let api = Api {
+        cancel: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        ))),
+        ..Default::default()
+    };
+    let result = detail(&api, &json!({"Id":"series","Type":"Series"}));
+    assert!(result["episodes_error"].is_string());
+    assert!(result["episodes"].is_null());
 }
 impl Ui {
     pub fn show_detail(&mut self, v: Value) {
@@ -437,6 +473,7 @@ impl Ui {
             .as_array()
             .is_some_and(|list| list.iter().any(|a| a["Id"] == v["Id"]));
         let mut left = x;
+        let tab_width = if width < 900 { 108 } else { 128 };
         for (i, label) in [
             "Episodes",
             "Cast",
@@ -448,7 +485,7 @@ impl Ui {
             if (i == 0 && !series) || (person && i != 2) {
                 continue;
             }
-            let tab = [left, y, 128, 36];
+            let tab = [left, y, tab_width, 36];
             let selected = self.hub.tab == i;
             d.label(
                 tab,
@@ -463,10 +500,14 @@ impl Ui {
                 true,
             );
             if selected {
-                d.soft_panel([left + 47, y + 34, 34, 3], 0xff000000 | accent(), 3);
+                d.soft_panel(
+                    [left + (tab_width - 34) / 2, y + 34, 34, 3],
+                    0xff000000 | accent(),
+                    3,
+                );
             }
             self.hits.push((tab, Act::Tab(i)));
-            left += 136;
+            left += tab_width + 8;
         }
         let fav = v["UserData"]["IsFavorite"] == true;
         if !person && (width + 2 * x < 1000 || txt(v, "Type") == "Episode") {
@@ -538,7 +579,7 @@ impl Ui {
         if eps && !source.is_empty() {
             let r = [left, y, 156, 36];
             let open = matches!(self.hub.ctx.popup, Some(context::Popup::Seasons(_)));
-            style::glass(d, r, style::SMALL_CORNER, open || inside(r, self.mouse));
+            style::optical(d, r, style::SMALL_CORNER, open || inside(r, self.mouse));
             d.label(
                 [left + 6, y, 117, 36],
                 &context::season_label(self.hub.season),
@@ -556,9 +597,27 @@ impl Ui {
             self.hits.push((r, Act::Season));
         }
         if visible.is_empty() {
+            let error = match self.hub.tab {
+                0 => self.hub.data["episodes_error"].as_str(),
+                1 => self.hub.data["item_error"].as_str(),
+                _ => self.hub.data["similar_error"].as_str(),
+            };
+            if let Some(message) = error {
+                d.label([x, y + 49, width, 32], message, 16, DIM, false, false);
+                if height >= 125 {
+                    self.button(
+                        d,
+                        [x, y + 88, 112, 36],
+                        "Retry",
+                        Act::Info(v.clone()),
+                        false,
+                    );
+                }
+                return;
+            }
             d.label(
                 [x, y + 49, width, 32],
-                if self.hub.data["similar"].is_null() {
+                if self.hub.data["similar"].is_null() && self.hub.data["similar_error"].is_null() {
                     "Loading…"
                 } else {
                     "Nothing available for this title"
@@ -783,7 +842,7 @@ impl Ui {
                     let genre = genre.clone();
                     self.status = "Choosing an unwatched film…".into();
                     thread::spawn(move || {
-                        let v=api.list(&format!("/Items?UserId={}&Recursive=true&IsPlayed=false&IncludeItemTypes=Movie&Fields=Overview,Genres,MediaStreams&SortBy=Random&Limit=1{}",api.user,if genre.is_empty(){String::new()}else{format!("&Genres={}",enc(&genre))})).into_iter().next();
+                        let v=api.list_checked(&format!("/Items?UserId={}&Recursive=true&IsPlayed=false&IncludeItemTypes=Movie&Fields=Overview,Genres,MediaStreams&SortBy=Random&Limit=1{}",api.user,if genre.is_empty(){String::new()}else{format!("&Genres={}",enc(&genre))})).map(|items| items.into_iter().next());
                         let _ = tx.send(Msg::Surprise(generation, v));
                     });
                 }

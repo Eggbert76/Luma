@@ -2,6 +2,7 @@ use super::*;
 use std::{cell::Cell, time::Instant};
 pub const CARD_CORNER: i32 = 24;
 pub const SMALL_CORNER: i32 = 16;
+pub const CONTROL_CORNER: i32 = 20;
 pub const LOOKS: [(&str, u32, u32, u32, u32); 5] = [
     ("Obsidian", 0x050607, 0x1b1c20, 0xe1e4ed, 0x8992aa),
     ("Aurora", 0x070f14, 0x142630, 0x68ead1, 0xa786ff),
@@ -14,7 +15,7 @@ pub fn opaque() -> bool {
     OPAQUE.get()
 }
 pub const GLASS_CORNER: i32 = 30;
-pub use crate::glass::{frost, glass};
+pub use crate::glass::{frosted, frosted_sheet, matte, matte_canvas, optical};
 pub fn reduced() -> bool {
     REDUCE.get()
 }
@@ -109,7 +110,7 @@ impl Effects {
             if age >= 2600 {
                 self.notice = None;
                 changed = true;
-            } else if !reduced() && (age < 300 || age > 2300) {
+            } else if !reduced() && !(300..=2300).contains(&age) {
                 changed = true;
             }
         }
@@ -138,7 +139,7 @@ impl Effects {
                 mix(palette().2, accent(), 38),
                 52,
             );
-            glass(d, [w / 2 - 160, y, 320, 50], 50, false);
+            optical(d, [w / 2 - 160, y, 320, 50], 50, false);
             d.glyph([w / 2 - 142, y, 36, 50], 0xe73e, 17, accent());
             d.label([w / 2 - 106, y, 248, 50], s, 16, FG, true, true);
         }
@@ -178,7 +179,7 @@ pub unsafe fn splash(d: &Brush, w: i32, h: i32, t: Instant) {
     );
     d.label(
         [0, h / 2 + 76, w, 24],
-        "I M M E R S I O N    /    4 . 0",
+        &format!("M A T E R I A L S    /    {}", env!("CARGO_PKG_VERSION")),
         13,
         mix(p.1, accent(), (f * f * 100.) as u32),
         true,
