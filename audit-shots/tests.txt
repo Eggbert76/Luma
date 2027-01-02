@@ -1,0 +1,49 @@
+
+running 1 test
+test reader::a_screen_reader_finds_and_presses_a_button ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.48s
+
+
+running 1 test
+test deck::console::tests::mixer_and_panel ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.50s
+
+
+running 1 test
+title-episodes 936x555: mean difference 1.947 of 255, 1.817% above 24, text shifts {(0, 0): 20}
+title-cast 936x555: mean difference 1.670 of 255, 1.318% above 24, text shifts {(0, 0): 17, (1, 0): 4}
+title-episodes 1440x800: mean difference 1.250 of 255, 0.903% above 24, text shifts {(0, 0): 27}
+title-cast 1440x800: mean difference 1.312 of 255, 1.003% above 24, text shifts {(0, 0): 32}
+title-episodes 2560x1440: mean difference 0.956 of 255, 0.487% above 24, text shifts {(0, 0): 39}
+title-cast 2560x1440: mean difference 0.977 of 255, 0.451% above 24, text shifts {(0, 0): 44}
+library-theme0 1440x800: mean difference 0.704 of 255, 0.893% above 24, text shifts {(0, 0): 22}
+library-theme1 1440x800: mean difference 0.679 of 255, 0.888% above 24, text shifts {(0, 0): 22}
+library-theme2 1440x800: mean difference 0.724 of 255, 0.921% above 24, text shifts {(0, 0): 22}
+library-theme3 1440x800: mean difference 0.679 of 255, 0.887% above 24, text shifts {(0, 0): 22}
+library-theme4 1440x800: mean difference 0.675 of 255, 0.884% above 24, text shifts {(0, 0): 22}
+library 2560x1440: mean difference 0.559 of 255, 0.843% above 24, text shifts {(0, 0): 51}
+library-hover 1440x800: mean difference 0.944 of 255, 1.179% above 24, text shifts {(0, 0): 30}
+library-List 1440x800: mean difference 1.041 of 255, 1.037% above 24, text shifts {(0, 0): 15}
+library-Large 1440x800: mean difference 0.451 of 255, 0.535% above 24, text shifts {(0, 0): 10}
+library-dpi120 1475x968: mean difference 3.269 of 255, 2.472% above 24, text shifts {(-1, 0): 2, (0, 0): 23}
+
+thread 'check::window_render' (7552) panicked at src\check.rs:1484:9:
+library-dpi120 1180x774 looks different
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test check::window_render ... FAILED
+
+failures:
+
+failures:
+    check::window_render
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 15.81s
+
+
+running 1 test
+test scale::units_and_pixels ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.00s
+
