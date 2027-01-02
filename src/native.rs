@@ -232,7 +232,7 @@ pub struct NativeRenderer {
     dwrite: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
-    lines: HashMap<(String, FontKey, i32), IDWriteTextLayout>,
+    lines: HashMap<(String, FontKey, i32), (IDWriteTextLayout, i32)>,
     size: (i32, i32),
 }
 impl Drop for NativeRenderer {
@@ -429,8 +429,13 @@ impl NativeRenderer {
     fn thickened(key: FontKey) -> bool {
         key.compatible && !key.icon && crate::paint::text_weight(key.size, key.bold) == 600
     }
-    /// One line as GDI sets it: whole-pixel advances and no kerning.
-    unsafe fn line(&mut self, text: &str, key: FontKey, width: i32) -> Result<IDWriteTextLayout> {
+    /// One line as GDI sets it, with whole-pixel advances, and its indent.
+    unsafe fn line(
+        &mut self,
+        text: &str,
+        key: FontKey,
+        width: i32,
+    ) -> Result<(IDWriteTextLayout, i32)> {
         let name = (text.to_owned(), key, width);
         if let Some(line) = self.lines.get(&name) {
             return Ok(line.clone());
@@ -447,25 +452,30 @@ impl NativeRenderer {
             None,
             false,
         )?;
-        let plain = self.dwrite.CreateTypography()?;
-        plain.AddFontFeature(DWRITE_FONT_FEATURE {
-            nameTag: DWRITE_FONT_FEATURE_TAG_KERNING,
-            parameter: 0,
-        })?;
-        let all = DWRITE_TEXT_RANGE {
-            startPosition: 0,
-            length: utf.len() as u32,
-        };
-        line.SetTypography(&plain, all)?;
         if Self::thickened(key) {
-            line.cast::<IDWriteTextLayout1>()?
-                .SetCharacterSpacing(0., 1., 0., all)?;
+            line.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
+                0.,
+                1.,
+                0.,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: utf.len() as u32,
+                },
+            )?;
+        }
+        // Centre on a whole pixel, rounding the way GDI does.
+        let mut indent = 0;
+        if key.center {
+            let mut size = Default::default();
+            line.GetMetrics(&mut size)?;
+            line.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            indent = (width - size.widthIncludingTrailingWhitespace.round() as i32).max(0) / 2;
         }
         if self.lines.len() >= 512 {
             self.lines.clear();
         }
-        self.lines.insert(name, line.clone());
-        Ok(line)
+        self.lines.insert(name, (line.clone(), indent));
+        Ok((line, indent))
     }
     pub unsafe fn draw(&mut self, scene: &Scene) -> bool {
         if !scene.balanced() || scene.size.0 <= 0 || scene.size.1 <= 0 {
@@ -520,9 +530,9 @@ impl NativeRenderer {
                         };
                         self.brush.SetColor(&color(*argb));
                         if scene.compatible && !icon {
-                            let line = self.line(text, key, r[2])?;
+                            let (line, indent) = self.line(text, key, r[2])?;
                             let mut origin = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
-                            origin.startPoint.X = r[0] as f32;
+                            origin.startPoint.X = (r[0] + indent) as f32;
                             origin.startPoint.Y = r[1] as f32;
                             for _ in 0..1 + Self::thickened(key) as i32 {
                                 self.target.DrawTextLayout(
