@@ -741,7 +741,7 @@ impl Ui {
 }
 pub unsafe fn client(h: HWND) -> (i32, i32) {
     let mut r = RECT::default();
-    GetClientRect(h, &mut r);
+    scale::client(h, &mut r);
     (r.right, r.bottom)
 }
 /// A library is walked with the keyboard alone, from check::window_render.

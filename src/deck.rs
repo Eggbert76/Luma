@@ -189,6 +189,15 @@ impl Deck {
             },
         ))
     }
+    /// Redraw every control for the new display scaling.
+    pub unsafe fn rescaled(&mut self) {
+        self.pause.rescaled();
+        self.header.rescaled();
+        self.controls.preview.rescaled();
+        self.dock_controls.rescaled();
+        self.console.rescaled();
+        self.video_size = (0, 0);
+    }
     unsafe fn toggle(&mut self) {
         let h = GetParent(self.host);
         if let Some(p) = self.full.take() {
@@ -409,16 +418,11 @@ impl Deck {
         let pointer_over_video = {
             // Native video children sometimes receive movement instead of the root.
             let parent = GetParent(self.host);
-            let mut pt = POINT::default();
+            let pt = scale::cursor(parent).unwrap_or((-1, -1));
             let over = GetForegroundWindow() == parent
-                && GetCursorPos(&mut pt) != 0
-                && ScreenToClient(parent, &mut pt) != 0
-                && pt.x >= 0
-                && pt.y >= 0
-                && pt.x < self.video_size.0
-                && pt.y < self.video_size.1;
-            if over && self.pointer != (pt.x, pt.y) {
-                changed |= self.point((pt.x, pt.y));
+                && inside([0, 0, self.video_size.0, self.video_size.1], pt);
+            if over && self.pointer != pt {
+                changed |= self.point(pt);
             }
             over
         };
@@ -474,7 +478,7 @@ impl Deck {
         {
             let top = self.video_size.1 - self.reveal_height() - console::GLASS_GAP;
             if top < self.video_size.1
-                && SetWindowPos(
+                && scale::place(
                     self.console.glass,
                     null_mut(),
                     console::console_x(self.video_size.0),
@@ -786,10 +790,10 @@ impl Deck {
         SetWindowPos(
             h,
             HWND_TOPMOST,
-            m.rcWork.right - 534,
-            m.rcWork.bottom - 350,
-            512,
-            326,
+            m.rcWork.right - scale::px(534),
+            m.rcWork.bottom - scale::px(350),
+            scale::px(512),
+            scale::px(326),
             SWP_FRAMECHANGED,
         );
     }

@@ -32,6 +32,7 @@ use ui::*;
 mod frame_clock;
 mod native;
 mod runtime;
+mod scale;
 mod update;
 mod window;
 fn main() {

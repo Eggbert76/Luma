@@ -638,7 +638,7 @@ impl Ui {
                         self.spotlight = None;
                         let parent = GetParent(self.edits[0]);
                         let mut rect = RECT::default();
-                        GetClientRect(parent, &mut rect);
+                        scale::client(parent, &mut rect);
                         self.web_home = web::Web::home(
                             parent,
                             &api.base,
@@ -1872,8 +1872,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     y: rc.top,
                 };
                 ScreenToClient(GetParent(edit), &mut p);
-                if p.x != a || p.y != b || rc.right - rc.left != c {
-                    MoveWindow(edit, a, b, c, 24, 1);
+                let wanted = (scale::px(a), scale::px(b), scale::px(c));
+                if (p.x, p.y, rc.right - rc.left) != wanted {
+                    scale::place(edit, null_mut(), a, b, c, 24, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
             if (IsWindowVisible(edit) != 0) != visible {
@@ -3150,7 +3151,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             {
                 let mut old = window::Surface::new(d.0);
                 if old.reserve(d.0, span, h) {
-                    BitBlt(old.dc, 0, 0, span, h, cache.surface.dc, 0, 0, SRCCOPY);
+                    scale::blit(old.dc, 0, 0, span, h, cache.surface.dc, 0, 0, SRCCOPY);
                     cache.previous = Some((old, std::time::Instant::now()));
                 }
             }
@@ -3171,7 +3172,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 cache.key = key;
             }
             let crop = (-yy).max(0);
-            BitBlt(
+            scale::blit(
                 d.0,
                 l,
                 yy + crop,
@@ -3472,7 +3473,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 TitleBackdrop { surface, key }
             }
         };
-        BitBlt(
+        scale::blit(
             d.0,
             x,
             top,

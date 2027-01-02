@@ -777,7 +777,7 @@ impl Ui {
             Web => {
                 let h = GetParent(self.edits[0]);
                 let mut r = RECT::default();
-                GetClientRect(h, &mut r);
+                scale::client(h, &mut r);
                 self.hub.seerr = false;
                 self.web_home = web::Web::open(
                     h,

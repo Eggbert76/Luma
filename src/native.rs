@@ -219,8 +219,9 @@ fn properties(kind: D2D1_RENDER_TARGET_TYPE) -> D2D1_RENDER_TARGET_PROPERTIES {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_IGNORE,
         },
-        dpiX: 96.,
-        dpiY: 96.,
+        // Scenes are in units; the target turns them into pixels.
+        dpiX: 96. * scale::factor(),
+        dpiY: 96. * scale::factor(),
         ..Default::default()
     }
 }
@@ -362,9 +363,17 @@ impl NativeRenderer {
             }
         }
         self.target.BeginDraw();
+        // The frame is in pixels already, so it fills the target exactly.
+        let s = scale::factor();
+        let full = D2D_RECT_F {
+            left: 0.,
+            top: 0.,
+            right: size.0 as f32 / s,
+            bottom: size.1 as f32 / s,
+        };
         self.target.DrawBitmap(
             frame,
-            None,
+            Some(&full),
             1.,
             D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             None,
@@ -448,14 +457,14 @@ impl NativeRenderer {
             &font,
             width as f32,
             key.size as f32 * 2.,
-            1.,
+            scale::factor(),
             None,
             false,
         )?;
         if Self::thickened(key) {
             line.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
                 0.,
-                1.,
+                1. / scale::factor(),
                 0.,
                 DWRITE_TEXT_RANGE {
                     startPosition: 0,
@@ -477,11 +486,11 @@ impl NativeRenderer {
         self.lines.insert(name, (line.clone(), indent));
         Ok((line, indent))
     }
-    pub unsafe fn draw(&mut self, scene: &Scene) -> bool {
+    pub unsafe fn draw(&mut self, scene: &Scene, pixels: (i32, i32)) -> bool {
         if !scene.balanced() || scene.size.0 <= 0 || scene.size.1 <= 0 {
             return false;
         }
-        if !self.resize(scene.size) {
+        if !self.resize(pixels) {
             return false;
         }
         self.target.BeginDraw();
@@ -566,7 +575,7 @@ impl NativeRenderer {
                                     &self.brush,
                                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                 );
-                                origin.startPoint.X += 1.;
+                                origin.startPoint.X += 1. / scale::factor();
                             }
                             continue;
                         }
@@ -660,7 +669,7 @@ impl NativeRenderer {
                         };
                         image.used = frame;
                         let (w, h) = image.size;
-                        let exact = (r[2], r[3]) == (w, h);
+                        let exact = (scale::px(r[2]), scale::px(r[3])) == (w, h);
                         if *radius <= 0. {
                             self.target.DrawBitmap(
                                 &image.bitmap,
@@ -740,9 +749,9 @@ fn texture_cache_is_bounded_and_keeps_the_current_frame() {
                     vec![0xff336699; 1 << 20]
                 });
             });
-            assert!(target.draw(&scene));
+            assert!(target.draw(&scene, scene.size));
             // The newest picture is always among those kept.
-            assert!(target.draw(&scene));
+            assert!(target.draw(&scene, scene.size));
             assert!(held().0 <= TEXTURE_BUDGET && held().0 == held().1 * bytes(size));
         }
         assert_eq!(held().1, keep);

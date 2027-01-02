@@ -886,7 +886,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
                 u.hits.iter().map(|(r, _)| *r).collect::<Vec<_>>()
             );
             assert!(
-                native_target.draw(&scene),
+                native_target.draw(&scene, scene.size),
                 "native Settings {:?} {width}x{height}",
                 category
             );
@@ -1270,8 +1270,10 @@ unsafe fn sample_art() -> Image {
 }
 unsafe fn pixels(mem: HDC, width: i32, height: i32) -> Vec<u32> {
     let mut copy = window::Surface::new(mem);
-    assert!(copy.reserve(mem, width, height));
-    BitBlt(copy.dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+    assert!(copy.reserve_pixels(mem, width, height));
+    scale::in_pixels(mem, || {
+        BitBlt(copy.dc, 0, 0, width, height, mem, 0, 0, SRCCOPY)
+    });
     GdiFlush();
     (0..height)
         .flat_map(|y| copy.row(y, width).to_vec())
@@ -1416,17 +1418,20 @@ unsafe fn title_backdrop_follows_every_input(u: &mut Ui, mem: HDC) {
 /// the same, and the pictures may differ only as far as edge smoothing does.
 unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
     assert!(u.native_page(), "{name} must be drawn by Direct2D");
+    // `w` by `h` units; the pictures are in pixels.
+    let (pw, ph) = (scale::px(w), scale::px(h));
+    scale::prepare(mem);
     u.render(&Brush(mem), w, h);
     let hits: Vec<_> = u.hits.iter().map(|(r, _)| *r).collect();
-    let expected = pixels(mem, w, h);
+    let expected = pixels(mem, pw, ph);
     let mut canvas = window::Surface::new(mem);
-    assert!(canvas.reserve(mem, w, h));
-    let mut target = native::NativeRenderer::to_memory(canvas.dc, (w, h)).unwrap();
+    assert!(canvas.reserve_pixels(mem, pw, ph));
+    let mut target = native::NativeRenderer::to_memory(canvas.dc, (pw, ph)).unwrap();
     let scene = native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
     assert!(scene.balanced());
     assert_eq!(hits, u.hits.iter().map(|(r, _)| *r).collect::<Vec<_>>());
-    assert!(target.draw(&scene), "{name} {w}x{h}");
-    let drawn = pixels(canvas.dc, w, h);
+    assert!(target.draw(&scene, (pw, ph)), "{name} {w}x{h}");
+    let drawn = pixels(canvas.dc, pw, ph);
     let gap = |a: u32, b: u32| {
         (0..3)
             .map(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255))
@@ -1446,8 +1451,8 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         let fynvi_core::scene::Command::Text { rect, .. } = cmd else {
             continue;
         };
-        let [x, y, a, b] = *rect;
-        if x < 3 || y < 80 || x + a + 3 > w || y + b + 3 > h {
+        let [x, y, a, b] = rect.map(scale::px);
+        if x < 3 || y < scale::px(80) || x + a + 3 > pw || y + b + 3 > ph {
             continue;
         }
         let fit = |dx: i32, dy: i32| -> u32 {
@@ -1455,8 +1460,8 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
                 .flat_map(|j| (x..x + a).map(move |i| (i, j)))
                 .map(|(i, j)| {
                     gap(
-                        expected[(j * w + i) as usize],
-                        drawn[((j + dy) * w + i + dx) as usize],
+                        expected[(j * pw + i) as usize],
+                        drawn[((j + dy) * pw + i + dx) as usize],
                     )
                 })
                 .sum()
@@ -1468,7 +1473,7 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         *shifts.entry(best).or_insert(0) += 1;
     }
     eprintln!(
-        "{name} {w}x{h}: mean difference {mean:.3} of 255, {far:.3}% above 24, text shifts {shifts:?}"
+        "{name} {pw}x{ph}: mean difference {mean:.3} of 255, {far:.3}% above 24, text shifts {shifts:?}"
     );
     // Wine lacks Segoe UI and blends transparent gradients wrongly.
     if std::env::var_os("WINEPREFIX").is_none() {
@@ -1479,8 +1484,8 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         );
     }
     if std::env::var_os("LUMA_PREVIEW").is_some() {
-        dump(mem, w, h, &format!("{name}-processor-"));
-        dump(canvas.dc, w, h, &format!("{name}-direct2d-"));
+        dump(mem, pw, ph, &format!("{name}-processor-"));
+        dump(canvas.dc, pw, ph, &format!("{name}-direct2d-"));
     }
     if std::env::var_os("LUMA_BENCH").is_some() {
         let time = |draw: &mut dyn FnMut()| {
@@ -1503,14 +1508,17 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         });
         let whole = time(&mut || {
             let scene = native::record_compatible(w, h, || u.render(&Brush::native(), w, h));
-            assert!(target.draw(&scene));
+            assert!(target.draw(&scene, (pw, ph)));
         });
         eprintln!("Times {name} {w}x{h}, microseconds (median, p95): processor {processor:?}, recording alone {record:?}, recording and software Direct2D {whole:?}");
     }
     // Losing the device's pictures must be reported, not shown as gaps.
     drop(target);
-    let mut target = native::NativeRenderer::to_memory(canvas.dc, (w, h)).unwrap();
-    assert!(!target.draw(&scene), "{name}: missing artwork was accepted");
+    let mut target = native::NativeRenderer::to_memory(canvas.dc, (pw, ph)).unwrap();
+    assert!(
+        !target.draw(&scene, (pw, ph)),
+        "{name}: missing artwork was accepted"
+    );
 }
 unsafe fn browsing_matches_processor_path(u: &mut Ui, mem: HDC) {
     let (data, tab) = (u.hub.data.take(), u.hub.tab);
@@ -1588,6 +1596,14 @@ unsafe fn browsing_matches_processor_path(u: &mut Ui, mem: HDC) {
         u.hub.config["library"]["Movies"]["view"] = json!(view);
         both_paths(u, mem, 1440, 800, &format!("library-{view}"));
     }
+    // The same page at 125% and 150% has the same targets on more pixels.
+    u.hub.config = config.clone();
+    for dpi in [120, 144] {
+        scale::set(dpi);
+        both_paths(u, mem, 1180, 774, &format!("library-dpi{dpi}"));
+    }
+    scale::set(96);
+    scale::prepare(mem);
     // The search field and menus stay with the processor.
     u.quick = true;
     assert!(!u.native_page());
@@ -1614,7 +1630,7 @@ pub(crate) unsafe fn dump(mem: HDC, width: i32, height: i32, name: &str) {
     let bm = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     let dc = CreateCompatibleDC(mem);
     let old = SelectObject(dc, bm);
-    BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+    scale::in_pixels(mem, || BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY));
     GdiFlush();
     let mut buf = b"BM".to_vec();
     buf.extend((54 + width * height * 4).to_le_bytes());

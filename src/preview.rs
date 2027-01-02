@@ -146,7 +146,7 @@ impl Frame {
         let sw = W.min(H * a / b);
         let sh = H.min(W * b / a);
         let saved = SaveDC(dc);
-        let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, 22, 22);
+        let clip = scale::round_region(dc, [x, y, a, b], 22);
         SelectClipRgn(dc, clip);
         if let Some(colour) = tint {
             cinema_fade(

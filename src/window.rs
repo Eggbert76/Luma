@@ -1,5 +1,6 @@
 use super::*;
 use windows_sys::Win32::UI::HiDpi::*;
+const WM_RESCALED: u32 = WM_APP + 10;
 thread_local! {static CUSTOM:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 #[link(name = "dwmapi")]
 extern "system" {
@@ -75,12 +76,10 @@ unsafe fn caption(h: HWND, dc: HDC, w: i32) {
         return;
     }
     let d = Brush(dc);
-    let mut pt = POINT::default();
-    GetCursorPos(&mut pt);
-    ScreenToClient(h, &mut pt);
+    let pt = scale::cursor(h).unwrap_or((-1, -1));
     for i in 0..3 {
         let r = [w - 120 + i * 40, 0, 40, 32];
-        if inside(r, (pt.x, pt.y)) {
+        if inside(r, pt) {
             d.panel(r, if i == 2 { 0xc33c50 } else { 0x323944 }, 8);
         }
         d.glyph(
@@ -108,8 +107,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
             };
             ScreenToClient(h, &mut pt);
             let mut r = RECT::default();
-            GetClientRect(h, &mut r);
-            let (x, y) = (pt.x, pt.y);
+            scale::client(h, &mut r);
+            let (x, y) = (scale::unit(pt.x), scale::unit(pt.y));
             if IsZoomed(h) == 0 {
                 let code = match (x < 6, x >= r.right - 6, y < 6, y >= r.bottom - 6) {
                     (true, _, true, _) => HTTOPLEFT,
@@ -155,10 +154,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
         }
         WM_GETMINMAXINFO => {
             if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
-                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 360, y: 280 };
+                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: scale::px(360),
+                    y: scale::px(280),
+                };
                 return 0;
             }
-            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 952, y: 598 };
+            let least = &mut (*(l as *mut MINMAXINFO)).ptMinTrackSize;
+            *least = POINT {
+                x: scale::px(952),
+                y: scale::px(598),
+            };
+            if scale::factor() != 1. {
+                // A small screen with large scaling has fewer units than that.
+                if let Some(info) = work_area(h) {
+                    least.x = least.x.min(info.rcWork.right - info.rcWork.left);
+                    least.y = least.y.min(info.rcWork.bottom - info.rcWork.top);
+                }
+            }
             if custom_top_level(h) {
                 if let Some(info) = work_area(h) {
                     let bounds = &mut *(l as *mut MINMAXINFO);
@@ -174,6 +187,30 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
                     };
                 }
             }
+            0
+        }
+        WM_DPICHANGED => {
+            scale::set((p & 0xffff) as i32);
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<View>;
+            if !ptr.is_null() {
+                match (*ptr).try_borrow_mut() {
+                    Ok(mut view) => view.rescaled(),
+                    Err(_) => {
+                        PostMessageW(h, WM_RESCALED, 0, 0);
+                    }
+                }
+            }
+            let r = &*(l as *const RECT);
+            SetWindowPos(
+                h,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            PostMessageW(h, WM_APP, 0, 0);
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -224,7 +261,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
 pub unsafe fn launch() {
     use windows_sys::Win32::System::Com::*;
     let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut gd = 0;
     let input = gp::GdiplusStartupInput {
         GdiplusVersion: 1,
@@ -262,10 +299,22 @@ pub unsafe fn launch() {
     if h.is_null() {
         return;
     }
+    scale::follow(h);
+    if scale::factor() != 1. {
+        if let Some(info) = work_area(h) {
+            let (r, mut at) = (info.rcWork, RECT::default());
+            GetWindowRect(h, &mut at);
+            let a = scale::px(1180).min(r.right - r.left - 40);
+            let b = scale::px(774).min(r.bottom - r.top - 25);
+            let x = at.left.clamp(r.left, r.right - a);
+            let y = at.top.clamp(r.top, r.bottom - b);
+            SetWindowPos(h, null_mut(), x, y, a, b, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+    }
     // Windows supplies WS_CAPTION when creating an overlapped window.
     // Apply our frame after creation, before the first show.
     frame_mode(h, true);
-    let f = font(17, false);
+    let f = font(scale::px(17), false);
     let edits = std::array::from_fn(|i| {
         let e = CreateWindowExW(
             0,
@@ -420,9 +469,8 @@ pub unsafe fn launch() {
         }
         if CUSTOM.get() && m.hwnd == h && matches!(m.message, WM_LBUTTONUP | WM_MOUSEMOVE) {
             let mut r = RECT::default();
-            GetClientRect(h, &mut r);
-            let x = m.lParam as i16 as i32;
-            let y = (m.lParam >> 16) as i16 as i32;
+            scale::client(h, &mut r);
+            let (x, y) = scale::point(m.lParam);
             let over = x >= r.right - 120 && y < 32;
             if m.message == WM_LBUTTONUP && over {
                 let cmd = if x >= r.right - 40 {
@@ -442,7 +490,7 @@ pub unsafe fn launch() {
                     InvalidateRect(h, null(), 0);
                 } else {
                     let dc = GetDC(h);
-                    BitBlt(
+                    scale::blit(
                         dc,
                         r.right - 120,
                         0,
@@ -453,10 +501,14 @@ pub unsafe fn launch() {
                         0,
                         SRCCOPY,
                     );
+                    scale::prepare(dc);
                     caption(h, dc, r.right);
                     ReleaseDC(h, dc);
                 }
             }
+        }
+        if m.message == WM_RESCALED && m.hwnd == h {
+            guard.rescaled();
         }
         let u = &mut guard.ui;
         match m.message {
@@ -467,24 +519,16 @@ pub unsafe fn launch() {
                     WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
                 ) =>
             {
-                draw = u.popup_input(
-                    code,
-                    m.wParam,
-                    (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32),
-                );
+                draw = u.popup_input(code, m.wParam, scale::point(m.lParam));
             }
             WM_RBUTTONUP
                 if m.hwnd == h
-                    && u.deck.as_ref().is_none_or(|d| {
-                        d.docked
-                            && !d.dock_contains((
-                                m.lParam as i16 as i32,
-                                (m.lParam >> 16) as i16 as i32,
-                            ))
-                    }) =>
+                    && u.deck
+                        .as_ref()
+                        .is_none_or(|d| d.docked && !d.dock_contains(scale::point(m.lParam))) =>
             {
                 SetFocus(h);
-                u.popup_at((m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32));
+                u.popup_at(scale::point(m.lParam));
             }
             WM_KEYDOWN
                 if m.hwnd == h
@@ -507,7 +551,7 @@ pub unsafe fn launch() {
             WM_TIMER if m.hwnd == h && u.web_home.is_some() => {
                 draw = u.poll();
                 let mut rc = RECT::default();
-                GetClientRect(h, &mut rc);
+                scale::client(h, &mut rc);
                 if IsIconic(h) == 0
                     && u.web_home
                         .as_mut()
@@ -524,6 +568,7 @@ pub unsafe fn launch() {
                 }
             }
             WM_APP if m.hwnd == h => {}
+            WM_RESCALED if m.hwnd == h => {}
             code if code == WM_APP + 9 => style::apply(&u.hub.config),
             frame_clock::FRAME if m.hwnd == h => {
                 draw = IsIconic(h) == 0 && (u.animate() | std::mem::take(&mut frame_dirty));
@@ -574,10 +619,8 @@ pub unsafe fn launch() {
                 u.deck.as_mut().unwrap().wheel((m.wParam >> 16) as i16)
             }
             WM_LBUTTONDOWN if u.deck.as_ref().is_some_and(|d| !d.pip_active()) && m.hwnd == h => {
-                u.deck
-                    .as_mut()
-                    .unwrap()
-                    .press(m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
+                u.deck.as_mut().unwrap().press(pt.0, pt.1);
             }
             code if code == WM_APP + 8 => {
                 if let Some(d) = u.deck.as_mut() {
@@ -605,11 +648,11 @@ pub unsafe fn launch() {
                 if u.deck.as_ref().is_some_and(|d| !d.pip_active()) && m.hwnd == h =>
             {
                 let d = u.deck.as_mut().unwrap();
+                let pt = scale::point(m.lParam);
                 if m.message == WM_MOUSEMOVE {
-                    let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
                     draw = d.point(pt);
                 } else {
-                    d.click(m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32)
+                    d.click(pt.0, pt.1)
                 }
             }
             code if code == WM_APP + 1 && m.hwnd == h && u.deck.is_none() => {
@@ -624,14 +667,10 @@ pub unsafe fn launch() {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE
                 if m.hwnd == h
                     && u.deck.as_ref().is_some_and(|d| {
-                        d.dock_captured()
-                            || d.dock_contains((
-                                m.lParam as i16 as i32,
-                                (m.lParam >> 16) as i16 as i32,
-                            ))
+                        d.dock_captured() || d.dock_contains(scale::point(m.lParam))
                     }) =>
             {
-                let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
                 let d = u.deck.as_mut().unwrap();
                 match m.message {
                     WM_LBUTTONDOWN => d.dock_press(pt),
@@ -649,23 +688,23 @@ pub unsafe fn launch() {
                     && u.settings
                     && !u.activity.open
                     && u.web_home.is_none()
-                    && u.settings_state.scroll_track.is_some_and(|r| {
-                        inside(r, (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32))
-                    }) =>
+                    && u.settings_state
+                        .scroll_track
+                        .is_some_and(|r| inside(r, scale::point(m.lParam))) =>
             {
                 u.settings_state.dragging = true;
                 SetCapture(h);
-                u.settings_drag((m.lParam >> 16) as i16 as i32);
+                u.settings_drag(scale::point(m.lParam).1);
             }
             WM_MOUSEMOVE | WM_LBUTTONUP if m.hwnd == h && u.settings_state.dragging => {
-                u.settings_drag((m.lParam >> 16) as i16 as i32);
+                u.settings_drag(scale::point(m.lParam).1);
                 if m.message == WM_LBUTTONUP || GetKeyState(1) >= 0 {
                     u.settings_state.dragging = false;
                     ReleaseCapture();
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP if m.hwnd == h => {
-                let pt = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+                let pt = scale::point(m.lParam);
                 let hit = |p| {
                     u.hits.iter().rev().position(|(r, _)| {
                         inside(*r, p)
@@ -972,7 +1011,12 @@ impl Surface {
             rendered: (0, 0),
         }
     }
+    /// Room for `w` by `h` units, drawn in units.
     pub(crate) unsafe fn reserve(&mut self, dc: HDC, w: i32, h: i32) -> bool {
+        scale::prepare(self.dc);
+        self.reserve_pixels(dc, scale::px(w), scale::px(h))
+    }
+    pub(crate) unsafe fn reserve_pixels(&mut self, dc: HDC, w: i32, h: i32) -> bool {
         if self.dc.is_null() {
             return false;
         }
@@ -1023,6 +1067,12 @@ impl Drop for Surface {
         }
     }
 }
+/// The size of the window's inside in pixels.
+unsafe fn pixels(h: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    GetClientRect(h, &mut r);
+    (r.right, r.bottom)
+}
 struct View {
     desktop: desktop::Desktop,
     ui: Ui,
@@ -1031,19 +1081,32 @@ struct View {
     native_failed: bool,
 }
 impl View {
-    unsafe fn renderer(
-        &mut self,
-        h: HWND,
-        size: (i32, i32),
-    ) -> Option<&mut native::NativeRenderer> {
+    /// Everything that was drawn for the previous display scaling goes.
+    unsafe fn rescaled(&mut self) {
+        self.buffer.rendered = (0, 0);
+        self.native = None;
+        let u = &mut self.ui;
+        u.hero_cache = None;
+        u.title_backdrop = None;
+        let f = font(scale::px(17), false);
+        let old = SendMessageW(u.edits[0], WM_GETFONT, 0, 0);
+        for e in u.edits {
+            SendMessageW(e, WM_SETFONT, f as _, 1);
+        }
+        DeleteObject(old as _);
+        if let Some(deck) = &mut u.deck {
+            deck.rescaled();
+        }
+    }
+    unsafe fn renderer(&mut self, h: HWND) -> Option<&mut native::NativeRenderer> {
         if self.native.is_none() {
-            self.native = native::NativeRenderer::new(h, size).ok();
+            self.native = native::NativeRenderer::new(h, pixels(h)).ok();
         }
         self.native.as_mut()
     }
     /// Draw Settings, a library grid or a title page with Direct2D.
     unsafe fn draw_native(&mut self, h: HWND, w: i32, height: i32) -> bool {
-        if self.renderer(h, (w, height)).is_none() {
+        if self.renderer(h).is_none() {
             return false;
         }
         let u = &mut self.ui;
@@ -1063,10 +1126,12 @@ impl View {
         } else {
             native::record_compatible(w, height, page)
         };
-        self.native.as_mut().is_some_and(|r| r.draw(&scene))
+        self.native
+            .as_mut()
+            .is_some_and(|r| r.draw(&scene, pixels(h)))
     }
     unsafe fn gpu(&mut self, h: HWND, rows: i32) -> bool {
-        let size = self.buffer.rendered;
+        let size = pixels(h);
         if !self.ui.hub.enabled("gpu")
             || self.desktop.failed
             || RESIZING.get()
@@ -1080,8 +1145,8 @@ impl View {
         }
         let (bits, pitch) = (self.buffer.bits, (self.buffer.capacity.0 * 4) as u32);
         let ok = self
-            .renderer(h, size)
-            .is_some_and(|r| r.display(size, bits, pitch, rows));
+            .renderer(h)
+            .is_some_and(|r| r.display(size, bits, pitch, scale::px(rows)));
         if !ok {
             self.native = None;
             self.desktop.failed = true;
@@ -1114,7 +1179,7 @@ impl View {
             }
             let dc = GetDC(h);
             let top = y.max(0);
-            BitBlt(dc, x, top, a, b + y - top, self.buffer.dc, x, top, SRCCOPY);
+            scale::blit(dc, x, top, a, b + y - top, self.buffer.dc, x, top, SRCCOPY);
             ReleaseDC(h, dc);
         }
     }
@@ -1129,17 +1194,17 @@ impl View {
         }
         let (bw, bh) = self.buffer.rendered;
         let rect = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + height,
+            left: scale::px(x),
+            top: scale::px(y),
+            right: scale::px(x + w),
+            bottom: scale::px(y + height),
         };
         // WS_CLIPCHILDREN excludes the new video region, including its curved edges.
         let dc = GetDC(h);
         if dc.is_null()
             || x + w > bw
             || y + height > bh
-            || BitBlt(dc, x, y, w, height, self.buffer.dc, x, y, SRCCOPY) == 0
+            || scale::blit(dc, x, y, w, height, self.buffer.dc, x, y, SRCCOPY) == 0
         {
             InvalidateRect(h, &rect, 0);
         }
@@ -1149,7 +1214,7 @@ impl View {
     }
     unsafe fn present(&mut self, h: HWND, dc: HDC, force: bool) {
         let mut rect = RECT::default();
-        GetClientRect(h, &mut rect);
+        scale::client(h, &mut rect);
         let (w, height) = (rect.right, rect.bottom);
         if w <= 0 || height <= 0 || IsIconic(h) != 0 || dc.is_null() {
             return;
@@ -1197,6 +1262,7 @@ impl View {
         }
         if w < 640 || height < 380 || !buf.reserve(dc, w, height) {
             let brush = CreateSolidBrush(rgb(BG));
+            GetClientRect(h, &mut rect);
             FillRect(dc, &rect, brush);
             DeleteObject(brush);
             return;
@@ -1219,7 +1285,7 @@ impl View {
         }
         // Exposure paints can reuse the uploaded frame. gpu() forces a full upload on resize or device creation.
         if !self.gpu(h, if redraw { height } else { 0 }) {
-            BitBlt(dc, 0, 0, w, height, self.buffer.dc, 0, 0, SRCCOPY);
+            scale::blit(dc, 0, 0, w, height, self.buffer.dc, 0, 0, SRCCOPY);
         }
         if let Some(deck) = self.ui.deck.as_mut().filter(|d| d.docked) {
             let old = deck.dock_bounds();
@@ -1374,6 +1440,22 @@ unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
     }
     SendMessageW(h, WM_EXITSIZEMOVE, 0, 0);
     verify();
+    // Moving to a screen at 150% and back: the same layout on more pixels.
+    for (dpi, w, b) in [(144, 1770, 1161), (96, 1180, 774)] {
+        let to = RECT {
+            right: w,
+            bottom: b,
+            ..Default::default()
+        };
+        SendMessageW(h, WM_DPICHANGED, dpi, &to as *const RECT as isize);
+        let v = state.borrow();
+        assert_eq!(pixels(h), (w, b));
+        assert_eq!(v.buffer.rendered, (1180, 774));
+        let edge = scale::in_pixels(v.buffer.dc, || GetPixel(v.buffer.dc, w - 2, b - 2));
+        assert_eq!(edge, rgb(style::tone(BG)), "margins are filled at {dpi}");
+        let settings = v.ui.hits.iter().find(|(_, a)| matches!(a, Act::Settings));
+        assert_eq!(settings.unwrap().0[0], 1180 - 174);
+    }
     // A hidden parent lets Windows really maximise and restore the child
     // without displaying the test on the user's desktop.
     let parent = CreateWindowExW(

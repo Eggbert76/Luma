@@ -947,7 +947,7 @@ impl Ui {
                     let base = txt(&self.hub.config, "seerr").trim_end_matches('/');
                     if parse(base).is_ok() {
                         let mut rc = RECT::default();
-                        GetClientRect(h, &mut rc);
+                        scale::client(h, &mut rc);
                         self.preview.clear();
                         self.spotlight = None;
                         self.hub.seerr = true;

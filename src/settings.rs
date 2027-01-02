@@ -1030,7 +1030,15 @@ impl Ui {
         d.label([x + 18, y + 106, w - 36, 27], hint, 14, DIM, false, false);
         d.panel([x + 18, y + 140, w - 36, 48], TRACK, 12);
         d.panel([x + 19, y + 141, w - 38, 46], PANEL, 10);
-        MoveWindow(self.edits[0], x + 30, y + 152, w - 60, 24, 1);
+        scale::place(
+            self.edits[0],
+            null_mut(),
+            x + 30,
+            y + 152,
+            w - 60,
+            24,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         if IsWindowVisible(self.edits[0]) == 0 {
             ShowWindow(self.edits[0], SW_SHOW);
         }
@@ -1326,7 +1334,7 @@ impl Ui {
                 if let Some(api) = &self.api {
                     let parent = GetParent(self.edits[0]);
                     let mut r = RECT::default();
-                    GetClientRect(parent, &mut r);
+                    scale::client(parent, &mut r);
                     self.preview.clear();
                     self.hub.seerr = false;
                     self.web_home = web::Web::open(

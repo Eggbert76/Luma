@@ -239,11 +239,7 @@ impl Brush {
             return 0;
         }
         let saved = SaveDC(self.0);
-        let region = if corner >= w.min(h) {
-            CreateEllipticRgn(x, y, x + w, y + h)
-        } else {
-            CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, corner, corner)
-        };
+        let region = scale::round_region(self.0, [x, y, w, h], corner);
         SelectClipRgn(self.0, region);
         DeleteObject(region);
         saved
@@ -398,6 +394,9 @@ impl Brush {
         if dc.is_null() {
             return text.chars().count() as i32 * size / 2;
         }
+        if self.0.is_null() {
+            scale::prepare(dc);
+        }
         let old = SelectObject(dc, label_font(size, bold));
         let text = w(text);
         let mut extent = SIZE::default();
@@ -437,6 +436,10 @@ impl Brush {
         // Direct2D gets the same lines at the same height, measured with GDI.
         let measure = native.then(|| CardDc::acquire(null_mut()));
         let dc = measure.as_ref().map_or(self.0, |d| d.0);
+        let state = measure.as_ref().map_or(0, |_| SaveDC(dc));
+        if state != 0 {
+            scale::prepare(dc);
+        }
         let f = label_font(size, bold);
         let prev = SelectObject(dc, f);
         let mut metrics = TEXTMETRICW::default();
@@ -520,6 +523,9 @@ impl Brush {
             }
         }
         SelectObject(dc, prev);
+        if state != 0 {
+            RestoreDC(dc, state);
+        }
     }
     pub unsafe fn logo(&self, x: i32, y: i32) {
         // Three separate strokes form a compact, cinematic F mark.
@@ -706,10 +712,11 @@ impl Image {
         glare
     }
     /// Scale to the drawn size ahead of the first paint, off the interface thread.
-    pub unsafe fn prepare(&self, size: (i32, i32, bool)) {
-        if self.4.is_some() || size.0 <= 0 || size.1 <= 0 {
+    pub unsafe fn prepare(&self, (a, b, resume): (i32, i32, bool)) {
+        if self.4.is_some() || a <= 0 || b <= 0 {
             return;
         }
+        let size = (scale::px(a), scale::px(b), resume);
         let screen = GetDC(null_mut());
         let d = CreateCompatibleDC(screen);
         self.scale(screen, d, size);
@@ -717,6 +724,7 @@ impl Image {
         ReleaseDC(null_mut(), screen);
     }
     /// Replace the cached card bitmap, drawing through the spare context `d`.
+    /// The size is in pixels.
     unsafe fn scale(&self, dc: HDC, d: HDC, (a, b, resume): (i32, i32, bool)) {
         let old = self.3.get().0;
         if !old.is_null() {
@@ -743,7 +751,7 @@ impl Image {
             b,
             source,
             (self.1 - sw) / 2,
-            (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+            (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
             sw,
             sh,
             SRCCOPY,
@@ -802,25 +810,27 @@ impl Image {
         if let Some(logo) = &self.4 {
             let aw = a.min(self.1 * b / self.2).max(1);
             let bh = b.min(self.2 * a / self.1).max(1);
-            if (w, h) != (aw, bh) {
-                self.3.set((null_mut(), aw, bh, false));
+            let (pw, ph) = (scale::px(aw), scale::px(bh));
+            if (w, h) != (pw, ph) {
+                self.3.set((null_mut(), pw, ph, false));
                 self.6.set(picture_id());
             }
             native::image(
                 [x, y + (b - bh) / 2, aw, bh],
                 0.,
                 1.,
-                (self.6.get(), (aw, bh), false),
+                (self.6.get(), (pw, ph), false),
                 || {
-                    transparent(aw, bh, |g| {
+                    transparent(pw, ph, |g| {
                         gp::GdipSetInterpolationMode(g, gp::InterpolationModeHighQualityBicubic);
-                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, aw, bh);
+                        gp::GdipDrawImageRectI(g, logo.0, 0, 0, pw, ph);
                     })
                 },
             );
             return;
         }
-        let near = (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
+        let near =
+            (w - scale::px(a)).abs() <= 12 && (h - scale::px(b)).abs() <= 12 && shaded == resume;
         if self.3.get().0.is_null() || !near {
             self.prepare((a, b, resume));
         }
@@ -841,6 +851,20 @@ impl Image {
             self.show_native([x, y, a, b], resume, alpha);
             return;
         }
+        // The cached picture has one value for each pixel, so place it in pixels.
+        let s = scale::of(dc);
+        let r = [x, y, a, b].map(|v| (v as f32 * s).round() as i32);
+        let corner = (style::CARD_CORNER as f32 * s).round() as i32;
+        scale::in_pixels(dc, || self.show_pixels(dc, r, resume, alpha, corner))
+    }
+    unsafe fn show_pixels(
+        &self,
+        dc: HDC,
+        [x, y, a, b]: Box4,
+        resume: bool,
+        alpha: u8,
+        corner: i32,
+    ) {
         if !visible(dc, [x, y, a, b]) {
             return;
         }
@@ -865,14 +889,7 @@ impl Image {
             // Preserve the high-quality cache and avoid allocating an image for every drag step.
             let saved = SaveDC(dc);
             let prev = SelectObject(d, self.0);
-            let clip = CreateRoundRectRgn(
-                x,
-                y,
-                x + a + 1,
-                y + b + 1,
-                style::CARD_CORNER,
-                style::CARD_CORNER,
-            );
+            let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
             ExtSelectClipRgn(dc, clip, RGN_AND);
             let sw = self.1.min(self.2 * a / b);
             let sh = self.2.min(self.1 * b / a);
@@ -885,7 +902,7 @@ impl Image {
                 b,
                 d,
                 (self.1 - sw) / 2,
-                (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+                (self.2 - sh) * (if a > scale::px(700) { 34 } else { 50 }) / 100,
                 sw,
                 sh,
                 SRCCOPY,
@@ -906,14 +923,7 @@ impl Image {
         }
         let prev = SelectObject(d, cache);
         let state = SaveDC(dc);
-        let clip = CreateRoundRectRgn(
-            x,
-            y,
-            x + a + 1,
-            y + b + 1,
-            style::CARD_CORNER,
-            style::CARD_CORNER,
-        );
+        let clip = CreateRoundRectRgn(x, y, x + a + 1, y + b + 1, corner, corner);
         ExtSelectClipRgn(dc, clip, RGN_AND);
         let (_, cw, ch, _) = self.3.get();
         if alpha == 255 && cw == a && ch == b {
@@ -1169,15 +1179,17 @@ impl Brush {
             // The same strokes as the processor path, kept as a small picture.
             let half = size / 2 + 4;
             let side = 2 * half;
-            let key = 1 << 63 | (size as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
+            let wide = scale::px(size);
+            let key = 1 << 63 | (wide as u64 & 0xfff) << 40 | (code as u64) << 24 | color as u64;
             native::image(
                 [x + a / 2 - half, y + b / 2 - half, side, side],
                 0.,
                 1.,
-                (key, (side, side), false),
+                (key, (scale::px(side), scale::px(side)), false),
                 || {
+                    let (side, half) = (scale::px(side), scale::px(half));
                     transparent(side, side, |g| {
-                        draw_icon(g, (half, half), code, size, color)
+                        draw_icon(g, (half, half), code, wide, color)
                     })
                 },
             );
