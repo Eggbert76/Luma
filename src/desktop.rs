@@ -85,6 +85,7 @@ impl Gpu {
     }
 }
 const DISCORD_APP_ID: &str = "1587456057171648657";
+#[allow(clippy::too_many_arguments)]
 pub fn activity(
     title: &str,
     episode: &str,
