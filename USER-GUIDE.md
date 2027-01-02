@@ -22,6 +22,10 @@ Open **Settings > Integrations**. The service switches apply across profiles on 
 
 **Preview releases** — Off by default. Turn on Preview releases under Updates & help to be offered betas and release candidates as well as stable releases. Turning it off keeps the version you have until a newer stable release is published. Setup also asks before it replaces a newer version with an older one, and refuses when run silently.
 
+**Keyboard** — Tab moves through the controls and the arrow keys move between cards, scrolling as needed. Enter or Space opens, the Menu key shows a card's actions, and Escape goes back to the card you came from. Ctrl+F searches and Ctrl+K also finds commands such as Settings.
+
+**Accessibility** — Fynvi follows the Windows display scaling of each screen, and the Windows settings for animation, transparency and high contrast. Screen readers can read and press the controls in the browsing screens, menus and Settings. The player's controls are not available to them yet; its keyboard shortcuts work.
+
 ## Immersion
 
 Use the play button on a Continue watching card to resume that specific title. Ctrl+R resumes the first unfinished item. The Play button on a series identifies the episode used for its format badges. Jellyfin supplies the metadata, so some badges may be absent.

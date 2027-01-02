@@ -3571,7 +3571,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             hub::image_path(
                 v,
                 "Backdrop/0",
-                &format!("maxWidth={}&quality=90", if a > 1920 { 3840 } else { 1920 }),
+                &format!(
+                    "maxWidth={}&quality=90",
+                    if scale::px(a) > 1920 { 3840 } else { 1920 }
+                ),
             )
         } else if ep && v["SeriesId"].is_string() && v["ImageTags"]["Primary"].is_null() {
             hub::tagged_image(
