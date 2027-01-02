@@ -53,7 +53,7 @@ pub enum Msg {
     Service(u64, u64, Res<services::Reply>),
     Progress(u64, usize),
     Method(String),
-    Downloaded(u64, Option<update::Download>),
+    Downloaded(u64, Res<update::Download>),
     DashboardAccess(u64, Res<bool>),
     PublicUpdate(u64, Res<(String, bool)>),
     Activity(u64, Res<activity::Snapshot>),
@@ -361,6 +361,7 @@ impl Ui {
             return;
         };
         let (generation, cancel) = self.begin_load();
+        timing::mark("load_start", 0);
         api.cancel = Some(cancel);
         self.art.retain(|_, img| img.is_some());
         self.status = "Loading from Jellyfin…".into();
@@ -1027,6 +1028,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             Act::Play(start) => {
                 if let (Some(a), Some(v)) = (self.api.clone(), self.detail.clone()) {
+                    timing::mark("play_request", 0);
                     self.cancel_load();
                     self.busy = true;
                     let (mut deck, mut port) =
@@ -1205,13 +1207,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     if serial == s.serial && s.downloading {
                         s.downloading = false;
                         s.checking = false;
-                        s.update_status = if file.is_some() {
-                            "Installer verified. Select Install to start setup."
-                        } else {
-                            "Verified publisher signature unavailable or download failed. Use View release."
-                        }
-                        .into();
-                        s.downloaded = file;
+                        s.update_failed = file.is_err();
+                        s.update_status = match &file {
+                            Ok(_) => "Installer verified. Select Install to start setup.".into(),
+                            Err(reason) => reason.clone(),
+                        };
+                        s.downloaded = file.ok();
                     }
                 }
                 Msg::PublicUpdate(serial, result) => self.settings_update_result(serial, result),
@@ -1360,6 +1361,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         self.busy = false;
                         self.limit = self.limit.max(self.scroll);
                         self.status.clear();
+                        timing::mark("load_cached", 0);
                         self.sections = rows;
                         self.feature = 0;
                     }
@@ -1370,6 +1372,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     }
                     self.busy = false;
                     self.status.clear();
+                    let code = if result.is_ok() {
+                        "load_done"
+                    } else {
+                        "load_failed"
+                    };
+                    timing::mark(code, 0);
                     match result {
                         Ok(rows) => {
                             if self.sections.is_empty()

@@ -88,6 +88,7 @@ impl Effects {
             let elapsed = start.elapsed().as_millis();
             if reduced() || elapsed >= SPLASH_TOTAL_MS {
                 self.startup = None;
+                crate::timing::mark("splash_done", 0);
                 if !reduced() {
                     self.transition = Some(Instant::now());
                 }

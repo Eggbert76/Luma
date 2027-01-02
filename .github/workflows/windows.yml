@@ -59,12 +59,67 @@ jobs:
           if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.4.0') { throw 'Wrong installed version' }
           if ((Get-FileHash (Join-Path $app 'libmpv-2.dll')).Hash -ne '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A') { throw 'Playback engine mismatch' }
           if ((Get-FileHash (Join-Path $app 'WebView2Loader.dll')).Hash -ne '462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF') { throw 'WebView2 loader mismatch' }
+          # Setup must refuse to replace a newer version unless someone agrees.
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{BEE54591-E0D5-4A2B-B094-F34BBBAC342C}_is1'
+          $version = (Get-ItemProperty $key).DisplayVersion
+          foreach ($newer in '99.0.0', '99.0.0-beta.1') {
+            Set-ItemProperty $key DisplayVersion $newer
+            $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode -eq 0 -or (Get-ItemProperty $key).DisplayVersion -ne $newer) { throw "Setup replaced $newer" }
+          }
+          Set-ItemProperty $key DisplayVersion $version
           $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0 -or (Test-Path (Join-Path $app 'Fynvi.exe')) -or (Test-Path (Join-Path $app 'libmpv-2.dll'))) { throw 'Uninstall failed' }
           if (!(Test-Path (Join-Path $env:LOCALAPPDATA 'Fynvi\Runtime'))) { throw 'Personal data was removed' }
+      - name: Check release verification against a published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'published'
+          gh release download v4.4.0 --dir $dir --pattern 'Fynvi-4.4.0-*'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $dir 'Fynvi-4.4.0-Setup.exe'
+          .\verify-release.ps1 -Installer $exe -Version 4.4.0
+          $env:FYNVI_SIGNED_INSTALLER_TEST = $exe
+          cargo test --release --locked update::foundation_installer_signature -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $signature = [IO.File]::ReadAllBytes("$exe.sig")
+          $digest = (Get-FileHash $exe).Hash
+          function Refuse([string]$Case, [string]$Name, [byte[]]$Payload, $Sig, [string]$Sum, [string]$Expected) {
+            $test = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "refuse-$Case")).FullName
+            $file = Join-Path $test "Fynvi-$Name-Setup.exe"
+            [IO.File]::WriteAllBytes($file, $Payload)
+            if ($Sig) { [IO.File]::WriteAllBytes("$file.sig", $Sig) }
+            Set-Content (Join-Path $test "Fynvi-$Name-SHA256.txt") "$Sum  Fynvi-$Name-Setup.exe"
+            try { .\verify-release.ps1 -Installer $file -Version $Name } catch {
+              if ("$_" -notmatch $Expected) { throw "$Case was refused for the wrong reason: $_" }
+              Write-Host "Refused as expected: $Case"
+              return
+            }
+            throw "Verification accepted: $Case"
+          }
+          $altered = [byte[]]$bytes.Clone()
+          $altered[100] = $altered[100] -bxor 1
+          $sha = [Security.Cryptography.SHA256]::Create()
+          $alteredDigest = [BitConverter]::ToString($sha.ComputeHash($altered)) -replace '-'
+          Refuse 'altered' '4.4.0' $altered $signature $digest 'SHA-256'
+          Refuse 'altered-with-new-checksum' '4.4.0' $altered $signature $alteredDigest 'signature'
+          Refuse 'unsigned' '4.4.0' $bytes $null $digest 'not signed'
+          Refuse 'wrongly-signed' '4.4.0' $bytes ([byte[]]::new(384)) $digest 'signature'
+          Refuse 'older-renamed' '99.0.0' $bytes $signature $digest 'signature'
+      - name: Write SHA-256 checksum
+        shell: pwsh
+        run: |
+          $setup = Get-Item outputs/*-Setup.exe
+          $sum = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText(($setup.FullName -replace '-Setup\.exe$', '-SHA256.txt'), "$sum  $($setup.Name)`n")
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: Fynvi-Windows-x64
-          path: outputs/*-Setup.exe
+          path: |
+            outputs/*-Setup.exe
+            outputs/*-SHA256.txt
           if-no-files-found: error

@@ -839,7 +839,9 @@ unsafe fn run(
         if !loaded && opening.elapsed().as_secs() >= 45 {
             break;
         }
+        // MPV_EVENT_PLAYBACK_RESTART: output has begun after opening or seeking.
         if e.id == 21 {
+            crate::timing::mark("play_ready", 0);
             sought = None; // The seek has landed.
         }
         if e.id == 8 {
