@@ -21,9 +21,9 @@ powershell -ExecutionPolicy Bypass -File measure.ps1 -Baseline .\4.4\Fynvi.exe -
 param(
     [Parameter(Mandatory)][string]$Baseline,
     [string]$Candidate,
-    [int]$Runs = 5,
+    [ValidateSet(1, 3, 5, 7, 9)][int]$Runs = 5,
     [int]$SettleSeconds = 10,
-    [int]$IdleSeconds = 20,
+    [int]$IdleSeconds = 30,
     [switch]$SkipPlayback,
     [string]$Output = (Join-Path $PSScriptRoot ('outputs\measure-{0:yyyyMMdd-HHmmss}' -f (Get-Date)))
 )
@@ -112,6 +112,7 @@ function Get-GpuSample([int]$Id) {
     try {
         $set = (Get-Counter '\GPU Engine(*)\Utilization Percentage', '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples |
             Where-Object InstanceName -like "pid_${Id}_*"
+        if (!$set) { return }
         [pscustomobject]@{
             Load = ($set | Where-Object Path -like '*utilization percentage' | Measure-Object CookedValue -Sum).Sum
             Memory = ($set | Where-Object Path -like '*dedicated usage' | Measure-Object CookedValue -Sum).Sum / 1MB
@@ -124,6 +125,7 @@ function Get-Figures($Marks) {
     $painted = 'frame', 'scroll'
     $loads = @($Marks | Where-Object Code -eq 'load_start')
     $figures['Window shown (ms)'] = (& $first 'window_shown' 0).Ms
+    $figures['Home loaded, behind the splash (ms)'] = (& $first 'load_done' 0).Ms
     $content = (& $first ('load_cached', 'load_done') 0).Ms
     $splash = & $first 'splash_done' 0
     if ($splash) { $content = [Math]::Max($content, $splash.Ms) }
@@ -131,7 +133,7 @@ function Get-Figures($Marks) {
     $opened = $loads[1].Ms
     $titles = (& $first ('load_cached', 'load_done') $opened).Ms
     $figures['Movies first titles (ms)'] = (& $first $painted $titles).Ms - $opened
-    $figures['Movies up to date (ms)'] = (& $first 'load_done' $opened).Ms - $opened
+    $figures['Movies up to date (ms)'] = (& $first $painted (& $first 'load_done' $opened).Ms).Ms - $opened
 
     # Only gaps between two frames of the same scroll count as frame times.
     $frames = @($Marks | Where-Object Code -in $painted)
@@ -190,11 +192,14 @@ function Measure-Run([string]$Exe, [string]$Timing) {
             'Idle memory, private (MB)' = $app.PrivateMemorySize64 / 1MB
         }
 
+        $cpu = $app.TotalProcessorTime.TotalMilliseconds
+        $clock.Restart()
         foreach ($delta in -120, 120, -120, 120) {
             foreach ($notch in 1..10) { [FynviWindow]::Wheel($window, $delta); Start-Sleep -Milliseconds 60 }
             Start-Sleep -Milliseconds 800
         }
         $app.Refresh()
+        $extra['CPU while scrolling (% of one core)'] = ($app.TotalProcessorTime.TotalMilliseconds - $cpu) / $clock.Elapsed.TotalMilliseconds * 100
         $extra['Memory after scrolling, private (MB)'] = $app.PrivateMemorySize64 / 1MB
 
         if (!$SkipPlayback) {
@@ -272,7 +277,7 @@ try {
 }
 
 $rows | Export-Csv (Join-Path $Output 'runs.csv') -NoTypeInformation -Encoding UTF8
-$format = { param($value) if ($null -eq $value) { 'not measured' } else { ([double]$value).ToString('0.0', $culture) } }
+$format = { param($value) if ($null -eq $value) { 'not measured' } else { ([double]$value).ToString('0.00', $culture) } }
 $text = @('# Fynvi measurements', '', "Median of $Runs runs per build, with the lowest and highest run in brackets.", '')
 $text += '| Figure | ' + ($builds.Keys -join ' | ') + ' |'
 $text += '| --- |' + (' ---: |' * $builds.Count)

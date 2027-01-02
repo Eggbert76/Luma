@@ -33,7 +33,11 @@ jobs:
           Start-Process python -ArgumentList '.github\measure-check\server.py' -RedirectStandardOutput server.log -RedirectStandardError server.err
           Start-Sleep 3
           .\.github\measure-check\signin.ps1 (Resolve-Path kit\Fynvi.exe).Path
-          .\measure.ps1 -Baseline kit\Fynvi.exe -Candidate kit\Fynvi.exe -Runs 2 -SettleSeconds 3 -IdleSeconds 5 -Output out
+          .\measure.ps1 -Baseline kit\Fynvi.exe -Candidate kit\Fynvi.exe -Runs 3 -SettleSeconds 3 -IdleSeconds 5 -Output out
+          $env:LOCALAPPDATA = "$pwd\signed-out"
+          New-Item signed-out\Fynvi -ItemType Directory | Out-Null
+          try { .\measure.ps1 -Baseline kit\Fynvi.exe -Runs 1 -Output out2; throw 'missed' } catch { Write-Host "Signed out: $_" }
+          Get-Process Fynvi -ErrorAction SilentlyContinue
       - name: What was left behind
         if: always()
         shell: powershell
