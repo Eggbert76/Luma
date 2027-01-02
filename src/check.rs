@@ -1249,6 +1249,8 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
         share(9, 24)
     );
     // Where each line of text landed, as the shift that fits it best.
+    use fynvi_core::scene::Command;
+    let mut worst = std::collections::BTreeMap::new();
     let mut shifts = std::collections::BTreeMap::new();
     for cmd in &scene.commands {
         let fynvi_core::scene::Command::Text { rect, .. } = cmd else {
@@ -1274,8 +1276,38 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
             .min_by_key(|&(dx, dy)| (fit(dx, dy), dx.abs() + dy.abs()))
             .unwrap();
         *shifts.entry(best).or_insert(0) += 1;
+        let Command::Text {
+            text, size, bold, ..
+        } = cmd
+        else {
+            unreachable!()
+        };
+        let ink = (y..y + b)
+            .flat_map(|j| (x..x + a).map(move |i| (i, j)))
+            .map(|(i, j)| {
+                gap(
+                    expected[(j * w + i) as usize],
+                    expected[(y * w + x) as usize],
+                ) as u64
+            })
+            .sum::<u64>()
+            .max(1);
+        let e = worst
+            .entry((*size, *bold))
+            .or_insert((0u64, 0u64, String::new()));
+        e.0 += fit(0, 0) as u64;
+        e.1 += ink;
+        if best != (0, 0) {
+            e.2 = format!("{text}{best:?}");
+        }
     }
-    println!("::notice::Text {name} {w}x{h}: lines by best (x, y) shift {shifts:?}");
+    println!(
+        "::notice::Text {name} {w}x{h}: lines by best (x, y) shift {shifts:?}; ink error {:?}",
+        worst
+            .iter()
+            .map(|(k, (e, i, t))| (*k, e * 100 / i, t.clone()))
+            .collect::<Vec<_>>()
+    );
     if std::env::var_os("LUMA_PREVIEW").is_some() {
         dump(mem, w, h, &format!("{name}-processor-"));
         dump(canvas.dc, w, h, &format!("{name}-direct2d-"));

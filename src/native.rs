@@ -387,8 +387,7 @@ impl NativeRenderer {
             family,
             None,
             DWRITE_FONT_WEIGHT(match crate::paint::text_weight(key.size, key.bold) {
-                // GDI has no semibold in the Segoe UI family and picks bold.
-                600 if key.compatible => 700,
+                600 if key.compatible => 400,
                 weight => weight,
             }),
             DWRITE_FONT_STYLE_NORMAL,
@@ -425,6 +424,11 @@ impl NativeRenderer {
         self.fonts.insert(key, font.clone());
         Ok(font)
     }
+    /// GDI finds no semibold in the Segoe UI family, so it thickens the regular
+    /// weight: each letter is a pixel wider and is smeared by that pixel.
+    fn thickened(key: FontKey) -> bool {
+        key.compatible && !key.icon && crate::paint::text_weight(key.size, key.bold) == 600
+    }
     /// One line as GDI sets it: whole-pixel advances and no kerning.
     unsafe fn line(&mut self, text: &str, key: FontKey, width: i32) -> Result<IDWriteTextLayout> {
         let name = (text.to_owned(), key, width);
@@ -448,13 +452,15 @@ impl NativeRenderer {
             nameTag: DWRITE_FONT_FEATURE_TAG_KERNING,
             parameter: 0,
         })?;
-        line.SetTypography(
-            &plain,
-            DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: utf.len() as u32,
-            },
-        )?;
+        let all = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: utf.len() as u32,
+        };
+        line.SetTypography(&plain, all)?;
+        if Self::thickened(key) {
+            line.cast::<IDWriteTextLayout1>()?
+                .SetCharacterSpacing(0., 1., 0., all)?;
+        }
         if self.lines.len() >= 512 {
             self.lines.clear();
         }
@@ -518,12 +524,15 @@ impl NativeRenderer {
                             let mut origin = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
                             origin.startPoint.X = r[0] as f32;
                             origin.startPoint.Y = r[1] as f32;
-                            self.target.DrawTextLayout(
-                                origin.startPoint,
-                                &line,
-                                &self.brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            );
+                            for _ in 0..1 + Self::thickened(key) as i32 {
+                                self.target.DrawTextLayout(
+                                    origin.startPoint,
+                                    &line,
+                                    &self.brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                );
+                                origin.startPoint.X += 1.;
+                            }
                             continue;
                         }
                         let font = self.font(key)?;
@@ -677,97 +686,5 @@ impl NativeRenderer {
         let end = self.target.EndDraw(None, None).is_ok();
         TEXTURES.with(|t| t.borrow_mut().trim());
         ok && end
-    }
-}
-
-#[test]
-fn probe_tmp() {
-    unsafe {
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-        let d = Brush(CreateCompatibleDC(null_mut()));
-        for (text, size, bold) in [
-            ("Meridian Signal 7", 17, true),
-            ("Meridian Signal 7", 17, false),
-            ("2007    ·    Series", 15, false),
-            ("Favourites", 16, false),
-            ("Test series", 47, true),
-            (
-                "When the tide uncovers a long-lost research station, two sisters return.",
-                16,
-                false,
-            ),
-            ("Play S01 E02", 17, true),
-        ] {
-            let gdi = d.label_width(text, size, bold);
-            let mut out = String::new();
-            for weight in if bold { vec![600, 700] } else { vec![400] } {
-                for natural in [0, 1, 2] {
-                    for kern in [0, 1] {
-                        let font = dwrite
-                            .CreateTextFormat(
-                                wide!("Segoe UI"),
-                                None,
-                                DWRITE_FONT_WEIGHT(weight),
-                                DWRITE_FONT_STYLE_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL,
-                                size as f32,
-                                wide!("en-gb"),
-                            )
-                            .unwrap();
-                        let utf: Vec<u16> = text.encode_utf16().collect();
-                        let l = if natural == 2 {
-                            dwrite.CreateTextLayout(&utf, &font, 5000., 200.).unwrap()
-                        } else {
-                            dwrite
-                                .CreateGdiCompatibleTextLayout(
-                                    &utf,
-                                    &font,
-                                    5000.,
-                                    200.,
-                                    1.,
-                                    None,
-                                    natural == 1,
-                                )
-                                .unwrap()
-                        };
-                        if kern == 0 {
-                            let t = dwrite.CreateTypography().unwrap();
-                            t.AddFontFeature(DWRITE_FONT_FEATURE {
-                                nameTag: DWRITE_FONT_FEATURE_TAG_KERNING,
-                                parameter: 0,
-                            })
-                            .unwrap();
-                            l.SetTypography(
-                                &t,
-                                DWRITE_TEXT_RANGE {
-                                    startPosition: 0,
-                                    length: utf.len() as u32,
-                                },
-                            )
-                            .unwrap();
-                        }
-                        let mut m = Default::default();
-                        l.GetMetrics(&mut m).unwrap();
-                        out +=
-                            &format!(" w{weight}n{natural}k{kern}={:.1}/{:.1}", m.width, m.height);
-                    }
-                }
-            }
-            println!("::notice::probe {text:?} {size} {bold}: gdi {gdi}{out}");
-        }
-        let f = font(17, true);
-        SelectObject(d.0, f);
-        let mut name = [0u16; 64];
-        GetTextFaceW(d.0, 64, name.as_mut_ptr());
-        let mut m = TEXTMETRICW::default();
-        GetTextMetricsW(d.0, &mut m);
-        println!(
-            "::notice::probe face {} weight {} overhang {} h {} asc {}",
-            String::from_utf16_lossy(&name),
-            m.tmWeight,
-            m.tmOverhang,
-            m.tmHeight,
-            m.tmAscent
-        );
     }
 }
