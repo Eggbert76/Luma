@@ -409,6 +409,9 @@ pub struct Image(
     Option<Logo>,
     std::cell::Cell<std::time::Instant>,
 );
+// SAFETY: bitmaps, GDI+ images and memory streams belong to the process, not
+// to a thread, and an Image has one owner: the loader, then the interface.
+unsafe impl Send for Image {}
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
@@ -491,6 +494,57 @@ impl Image {
         DeleteDC(m);
         c
     }
+    /// Scale to the drawn size ahead of the first paint, off the interface thread.
+    pub unsafe fn prepare(&self, size: (i32, i32, bool)) {
+        if self.4.is_some() || size.0 <= 0 || size.1 <= 0 {
+            return;
+        }
+        let screen = GetDC(null_mut());
+        let d = CreateCompatibleDC(screen);
+        self.scale(screen, d, size);
+        DeleteDC(d);
+        ReleaseDC(null_mut(), screen);
+    }
+    /// Replace the cached card bitmap, drawing through the spare context `d`.
+    unsafe fn scale(&self, dc: HDC, d: HDC, (a, b, resume): (i32, i32, bool)) {
+        let old = self.3.get().0;
+        if !old.is_null() {
+            DeleteObject(old);
+        }
+        let cache = CreateCompatibleBitmap(dc, a, b);
+        self.3.set((cache, a, b, resume));
+        if cache.is_null() {
+            return;
+        }
+        let source = CreateCompatibleDC(dc);
+        let old = SelectObject(source, self.0);
+        let saved = SelectObject(d, cache);
+        let sw = self.1.min(self.2 * a / b);
+        let sh = self.2.min(self.1 * b / a);
+        SetStretchBltMode(d, HALFTONE);
+        SetBrushOrgEx(d, 0, 0, null_mut());
+        StretchBlt(
+            d,
+            0,
+            0,
+            a,
+            b,
+            source,
+            (self.1 - sw) / 2,
+            (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
+            sw,
+            sh,
+            SRCCOPY,
+        );
+        if resume {
+            let fade = b * 3 / 4;
+            Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
+            Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
+        }
+        SelectObject(source, old);
+        DeleteDC(source);
+        SelectObject(d, saved);
+    }
     pub unsafe fn show(&self, dc: HDC, r: Box4) {
         self.show_card(dc, r, false)
     }
@@ -552,46 +606,14 @@ impl Image {
             SelectObject(d, prev);
             return;
         }
-        let (mut cache, w, h, shaded) = self.3.get();
-        let near =
-            !cache.is_null() && (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
-        if cache.is_null() || (!near && (w != a || h != b || shaded != resume)) {
-            if !cache.is_null() {
-                DeleteObject(cache);
-            }
-            cache = CreateCompatibleBitmap(dc, a, b);
-            self.3.set((cache, a, b, resume));
-            if cache.is_null() {
-                return;
-            }
-            let source = CreateCompatibleDC(dc);
-            let old = SelectObject(source, self.0);
-            let saved = SelectObject(d, cache);
-            let sw = self.1.min(self.2 * a / b);
-            let sh = self.2.min(self.1 * b / a);
-            SetStretchBltMode(d, HALFTONE);
-            SetBrushOrgEx(d, 0, 0, null_mut());
-            StretchBlt(
-                d,
-                0,
-                0,
-                a,
-                b,
-                source,
-                (self.1 - sw) / 2,
-                (self.2 - sh) * (if a > 700 { 34 } else { 50 }) / 100,
-                sw,
-                sh,
-                SRCCOPY,
-            );
-            if resume {
-                let fade = b * 3 / 4;
-                Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
-                Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
-            }
-            SelectObject(source, old);
-            DeleteDC(source);
-            SelectObject(d, saved);
+        let (_, w, h, shaded) = self.3.get();
+        let near = (w - a).abs() <= 12 && (h - b).abs() <= 12 && shaded == resume;
+        if self.3.get().0.is_null() || !near {
+            self.scale(dc, d, (a, b, resume));
+        }
+        let cache = self.3.get().0;
+        if cache.is_null() {
+            return;
         }
         let prev = SelectObject(d, cache);
         let state = SaveDC(dc);
