@@ -363,6 +363,7 @@ pub unsafe fn launch() {
         }
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
+        timing::mark("window_shown", 0);
         PostMessageW(h, WM_APP, 0, 0);
     } else {
         PostMessageW(h, WM_APP, 0, 0);
@@ -1194,7 +1195,14 @@ unsafe fn repaint(h: HWND, paint_dc: HDC, force: bool) {
     } else {
         paint_dc
     };
+    let began = std::time::Instant::now();
     view.present(h, dc, force);
+    let code = if view.ui.scrolling() {
+        "scroll"
+    } else {
+        "frame"
+    };
+    timing::mark(code, began.elapsed().as_micros() as u64);
     if paint_dc.is_null() {
         ReleaseDC(h, dc);
     }

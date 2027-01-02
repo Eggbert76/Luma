@@ -341,6 +341,7 @@ impl Ui {
             return;
         };
         let (generation, cancel) = self.begin_load();
+        timing::mark("load_start", 0);
         api.cancel = Some(cancel);
         self.art.retain(|_, img| img.is_some());
         self.status = "Loading from Jellyfin…".into();
@@ -1007,6 +1008,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             Act::Play(start) => {
                 if let (Some(a), Some(v)) = (self.api.clone(), self.detail.clone()) {
+                    timing::mark("play_request", 0);
                     self.cancel_load();
                     self.busy = true;
                     let (mut deck, mut port) =
@@ -1346,6 +1348,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         self.busy = false;
                         self.limit = self.limit.max(self.scroll);
                         self.status.clear();
+                        timing::mark("load_cached", 0);
                         self.sections = rows;
                         self.feature = 0;
                     }
@@ -1356,6 +1359,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     }
                     self.busy = false;
                     self.status.clear();
+                    let code = if result.is_ok() {
+                        "load_done"
+                    } else {
+                        "load_failed"
+                    };
+                    timing::mark(code, 0);
                     match result {
                         Ok(rows) => {
                             if self.sections.is_empty()

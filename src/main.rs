@@ -40,6 +40,7 @@ fn main() {
     diagnostics::install();
     unsafe { window::launch() }
     player::drain_on_exit();
+    timing::mark("exit", 0);
 }
 mod activity;
 #[cfg(test)]
@@ -52,5 +53,6 @@ mod hub;
 mod preview;
 mod services;
 mod session;
+mod timing;
 mod transport;
 mod web;

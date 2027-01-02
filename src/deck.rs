@@ -263,6 +263,9 @@ impl Deck {
             self.cancel
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        if cmd.starts_with("seek") {
+            timing::mark("seek", 0);
+        }
         let _ = self.tx.send(cmd.into());
     }
     pub unsafe fn point(&mut self, p: (i32, i32)) -> bool {
