@@ -228,6 +228,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, p: usize, l: isize) -> isize {
             SetDCBrushColor(p as _, rgb(style::tone(PANEL)));
             GetStockObject(DC_BRUSH) as _
         }
+        WM_GETOBJECT => {
+            let first = !reader::listening();
+            let Some(answer) = reader::answer(h, p, l) else {
+                return DefWindowProcW(h, m, p, l);
+            };
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<View>;
+            if first && !ptr.is_null() {
+                if let Ok(view) = (*ptr).try_borrow() {
+                    describe(h, &view.ui);
+                }
+            }
+            answer
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -569,6 +582,7 @@ pub unsafe fn launch() {
             }
             WM_APP if m.hwnd == h => {}
             WM_RESCALED if m.hwnd == h => {}
+            reader::MESSAGE if m.hwnd == h => u.assisted(m.wParam, m.lParam),
             code if code == WM_APP + 9 => style::apply(&u.hub.config),
             frame_clock::FRAME if m.hwnd == h => {
                 draw = IsIconic(h) == 0 && (u.animate() | std::mem::take(&mut frame_dirty));
@@ -1294,6 +1308,14 @@ impl View {
         }
     }
 }
+/// Keep the list for screen readers in step, once one has asked.
+unsafe fn describe(h: HWND, ui: &Ui) {
+    if reader::listening() {
+        let mut r = RECT::default();
+        scale::client(h, &mut r);
+        reader::update(ui.described(r.right, r.bottom));
+    }
+}
 // The pointer is installed only while the boxed state is alive. A nested
 // notification during layout must not borrow the same view twice.
 unsafe fn repaint(h: HWND, paint_dc: HDC, force: bool) {
@@ -1311,6 +1333,7 @@ unsafe fn repaint(h: HWND, paint_dc: HDC, force: bool) {
     };
     let began = std::time::Instant::now();
     view.present(h, dc, force);
+    describe(h, &view.ui);
     let code = if view.ui.scrolling() {
         "scroll"
     } else {

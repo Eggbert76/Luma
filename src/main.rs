@@ -31,6 +31,7 @@ mod ui;
 use ui::*;
 mod frame_clock;
 mod native;
+mod reader;
 mod runtime;
 mod scale;
 mod update;

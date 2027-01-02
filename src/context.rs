@@ -481,6 +481,45 @@ impl Ui {
             m.selected = Some(0);
         }
     }
+    /// The open menu or sheet, for screen readers.
+    pub(crate) fn popup_controls(&self) -> Option<Vec<reader::Control>> {
+        let item = |rect: &Box4, name: String, kind, focused| reader::Control {
+            rect: *rect,
+            name,
+            kind,
+            focused,
+        };
+        use reader::Kind::{Button, MenuItem, Text};
+        Some(match self.hub.ctx.popup.as_ref()? {
+            Popup::Item(m) => m
+                .rows
+                .iter()
+                .zip(&m.commands)
+                .enumerate()
+                .map(|(i, (r, c))| item(r, c.label().0.into(), MenuItem, m.selected == Some(i)))
+                .collect(),
+            Popup::Seasons(m) => m
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let at = m.first + i;
+                    let name = match m.choices.get(at) {
+                        Some((name, _)) => name.replace("    ·    ", ", "),
+                        None => season_label(m.entries[at].0),
+                    };
+                    item(r, name, MenuItem, m.focus == at)
+                })
+                .collect(),
+            Popup::Sheet(s) => {
+                let text = item(&s.panel, format!("{}. {}", s.title, s.text), Text, false);
+                let buttons = s.rows.iter().zip(&s.buttons).enumerate();
+                let buttons = buttons
+                    .map(|(i, (r, (name, _)))| item(r, (*name).into(), Button, s.selected == i));
+                std::iter::once(text).chain(buttons).collect()
+            }
+        })
+    }
     #[cfg(test)]
     pub(crate) fn popup_row(&self, index: usize) -> Option<Box4> {
         match &self.hub.ctx.popup {
