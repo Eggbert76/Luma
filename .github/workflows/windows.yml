@@ -52,11 +52,11 @@ jobs:
       - name: Test machine-wide installation and uninstall
         shell: pwsh
         run: |
-          $setup = (Get-Item outputs/Fynvi-4.4.0-Setup.exe).FullName
+          $setup = (Get-Item outputs/Fynvi-4.5.0-Setup.exe).FullName
           $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
           $app = Join-Path $env:ProgramFiles 'Fynvi'
-          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.4.0') { throw 'Wrong installed version' }
+          if ((Get-Item (Join-Path $app 'Fynvi.exe')).VersionInfo.FileVersion -ne '4.5.0') { throw 'Wrong installed version' }
           if ((Get-FileHash (Join-Path $app 'libmpv-2.dll')).Hash -ne '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A') { throw 'Playback engine mismatch' }
           if ((Get-FileHash (Join-Path $app 'WebView2Loader.dll')).Hash -ne '462B36FD1BE6CA9F7563466A89E57C41EF4A4DEF3E0A84FA885D203AEA4A3AAF') { throw 'WebView2 loader mismatch' }
           # Setup must refuse to replace a newer version unless someone agrees.
@@ -109,6 +109,22 @@ jobs:
           Refuse 'unsigned' '4.4.0' $bytes $null $digest 'not signed'
           Refuse 'wrongly-signed' '4.4.0' $bytes ([byte[]]::new(384)) $digest 'signature'
           Refuse 'older-renamed' '99.0.0' $bytes $signature $digest 'signature'
+      - name: Test upgrading the published release
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:ProgramFiles 'Fynvi\Fynvi.exe'
+          $settings = Join-Path $env:LOCALAPPDATA 'Fynvi\options.json'
+          Set-Content $settings '{"theme":"upgrade-check"}'
+          $before = (Get-FileHash $settings).Hash
+          $old = Join-Path $env:RUNNER_TEMP 'published\Fynvi-4.4.0-Setup.exe'
+          $new = (Get-Item outputs/Fynvi-4.5.0-Setup.exe).FullName
+          foreach ($step in @($old, '4.4.0'), @($new, '4.5.0')) {
+            $p = Start-Process -FilePath $step[0] -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Setup $($step[1]) failed: $($p.ExitCode)" }
+            if ((Get-Item $app).VersionInfo.FileVersion -ne $step[1]) { throw "Expected $($step[1]) to be installed" }
+          }
+          if ((Get-FileHash $settings).Hash -ne $before) { throw 'The upgrade changed personal settings' }
+          if (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Fynvi').Count -ne 1) { throw 'The upgrade left two installations' }
       - name: Write SHA-256 checksum
         shell: pwsh
         run: |
