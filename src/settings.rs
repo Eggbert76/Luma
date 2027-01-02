@@ -37,6 +37,7 @@ pub struct Settings {
     pub checking: bool,
     pub update_status: String,
     pub update_available: bool,
+    pub update_failed: bool,
     pub downloaded: Option<update::Download>,
     pub downloading: bool,
     pub percent: usize,
@@ -864,7 +865,12 @@ impl Ui {
                         "Checking GitHub for updates…".to_string()
                     }
                 } else if self.settings_state.update_status.is_empty() {
-                    "Check the official stable GitHub release.".into()
+                    if self.hub.enabled("preview_updates") {
+                        "Check GitHub for stable and preview releases."
+                    } else {
+                        "Check the official stable GitHub release."
+                    }
+                    .into()
                 } else {
                     self.settings_state.update_status.clone()
                 };
@@ -875,6 +881,10 @@ impl Ui {
                     None,
                     if self.settings_state.checking {
                         "Checking…"
+                    } else if self.settings_state.update_failed
+                        && !self.settings_state.update_available
+                    {
+                        "Try again"
                     } else {
                         "Check now"
                     }
@@ -895,7 +905,7 @@ impl Ui {
                     y += 14;
                 }
                 if self.settings_state.update_available {
-                    item!("Windows installer","Checked against GitHub’s SHA-256. Windows may warn about the unsigned publisher.",Act::DownloadUpdate,None,if self.settings_state.downloaded.is_some(){"Install"}else if self.settings_state.downloading{"Downloading…"}else{"Download"});
+                    item!("Windows installer","Checked against GitHub’s SHA-256. Windows may warn about the unsigned publisher.",Act::DownloadUpdate,None,if self.settings_state.downloaded.is_some(){"Install"}else if self.settings_state.downloading{"Downloading…"}else if self.settings_state.update_failed{"Try again"}else{"Download"});
                     item!(
                         "New version available",
                         "Open the official release page in your browser.",
@@ -904,6 +914,12 @@ impl Ui {
                         "View release"
                     );
                 }
+                toggle!(
+                    "Preview releases",
+                    "Also offer betas, which may be less reliable. Turning this off keeps the installed version.",
+                    Act::ConfigToggle("preview_updates"),
+                    self.hub.enabled("preview_updates")
+                );
                 let folder = txt(&self.hub.config, "updates").to_string();
                 item!(
                     "Trusted update folder",
@@ -1104,6 +1120,15 @@ impl Ui {
             }
             Act::ConfigToggle(key) => {
                 self.hub.config[key] = json!(!self.hub.enabled(key));
+                if key == "preview_updates" {
+                    // Results from the other channel no longer apply.
+                    let s = &mut self.settings_state;
+                    s.invalidate();
+                    s.update_available = false;
+                    s.update_failed = false;
+                    s.downloaded = None;
+                    s.update_status.clear();
+                }
                 if let Some(d) = self.deck.as_mut() {
                     if key == "windows_media" && !self.hub.enabled(key) {
                         d.controls.transport = None;
@@ -1146,22 +1171,22 @@ impl Ui {
                 SendMessageW(self.edits[0], 0xb1, 0, -1);
             }
             Act::CheckUpdate => {
-                if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
-                    self.settings_state.update_status =
-                        "Alpha builds are updated manually. Your stable installation is separate."
-                            .into();
+                if update::manual() {
+                    self.settings_state.update_status = update::MANUAL.into();
                     self.settings_state.checking = false;
                     return true;
                 }
                 if !self.settings_state.checking {
                     self.settings_state.checking = true;
                     self.settings_state.update_available = false;
+                    self.settings_state.update_failed = false;
                     self.settings_state.downloaded = None;
                     self.settings_state.downloading = false;
                     let serial = self.settings_state.serial;
                     let tx = self.tx.clone();
+                    let preview = self.hub.enabled("preview_updates");
                     thread::spawn(move || {
-                        let _ = tx.send(Msg::PublicUpdate(serial, update::public_status()));
+                        let _ = tx.send(Msg::PublicUpdate(serial, update::public_status(preview)));
                     });
                 }
             }
@@ -1174,23 +1199,31 @@ impl Ui {
                         self.hub.fx.toast("Close playback before installing");
                         return true;
                     }
-                    self.settings_state.update_status = if installer.install().is_some() {
-                        PostMessageW(GetParent(self.edits[0]), WM_CLOSE, 0, 0);
-                        "Setup opened."
-                    } else {
-                        "Setup did not start. Check again or view the release."
+                    match installer.install() {
+                        Ok(()) => {
+                            PostMessageW(GetParent(self.edits[0]), WM_CLOSE, 0, 0);
+                            self.settings_state.update_status = "Setup opened.".into();
+                        }
+                        Err((reason, keep)) => {
+                            self.settings_state.update_status = reason.into();
+                            if !keep {
+                                self.settings_state.update_failed = true;
+                                self.settings_state.downloaded = None;
+                            }
+                        }
                     }
-                    .into();
                 } else {
                     self.settings_state.percent = 0;
                     self.settings_state.downloading = true;
+                    self.settings_state.update_failed = false;
                     self.settings_state.checking = true;
                     let serial = self.settings_state.serial;
                     let tx = self.tx.clone();
+                    let preview = self.hub.enabled("preview_updates");
                     thread::spawn(move || {
                         let _ = tx.send(Msg::Downloaded(
                             serial,
-                            update::download(|n, total| {
+                            update::download(preview, |n, total| {
                                 let _ = tx.send(Msg::Progress(
                                     serial,
                                     n.saturating_mul(100) / total.max(1),
@@ -1201,7 +1234,7 @@ impl Ui {
                 }
             }
             Act::DownloadUpdate => {}
-            Act::ReleasePage => update::open_release(),
+            Act::ReleasePage => update::open_release(self.hub.enabled("preview_updates")),
             Act::Repair => {
                 self.settings_state.repair_help = !self.settings_state.repair_help;
             }
@@ -1237,8 +1270,9 @@ impl Ui {
                     "You’re up to date.".into()
                 };
             }
-            Err(_) => {
-                self.settings_state.update_status = "Unable to check GitHub. Try again.".into()
+            Err(reason) => {
+                self.settings_state.update_failed = true;
+                self.settings_state.update_status = reason;
             }
         }
     }

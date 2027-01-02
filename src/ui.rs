@@ -53,7 +53,7 @@ pub enum Msg {
     Service(u64, u64, Res<services::Reply>),
     Progress(u64, usize),
     Method(String),
-    Downloaded(u64, Option<update::Download>),
+    Downloaded(u64, Res<update::Download>),
     DashboardAccess(u64, Res<bool>),
     PublicUpdate(u64, Res<(String, bool)>),
     Activity(u64, Res<activity::Snapshot>),
@@ -1202,13 +1202,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     if serial == s.serial && s.downloading {
                         s.downloading = false;
                         s.checking = false;
-                        s.update_status = if file.is_some() {
-                            "Installer verified. Select Install to start setup."
-                        } else {
-                            "Verified publisher signature unavailable or download failed. Use View release."
-                        }
-                        .into();
-                        s.downloaded = file;
+                        s.update_failed = file.is_err();
+                        s.update_status = match &file {
+                            Ok(_) => "Installer verified. Select Install to start setup.".into(),
+                            Err(reason) => reason.clone(),
+                        };
+                        s.downloaded = file.ok();
                     }
                 }
                 Msg::PublicUpdate(serial, result) => self.settings_update_result(serial, result),

@@ -18,7 +18,9 @@ Open **Settings > Integrations**. The service switches apply across profiles on 
 
 **Appearance** — Artwork accents follow the poster palette when ambient lighting is available. Reduced motion skips the poster animation and corner easing. Drag an empty area of the in-app mini-player and release to dock it. The external always-on-top window remains freely positioned.
 
-**Updates** — Download progress is shown under Updates & support. After verification, choose Install and confirm to close Fynvi. Leave Launch Fynvi selected at the end of setup to reopen it.
+**Updates** — Download progress is shown under Updates & support. After verification, choose Install and confirm to close Fynvi. Leave Launch Fynvi selected at the end of setup to reopen it. If a check or download fails, Fynvi says why and offers Try again.
+
+**Preview releases** — Off by default. Turn on Preview releases under Updates & support to be offered betas and release candidates as well as stable releases. Turning it off keeps the version you have until a newer stable release is published. Setup also asks before it replaces a newer version with an older one, and refuses when run silently.
 
 ## Immersion
 
@@ -163,7 +165,7 @@ For public releases, use Updates & support > Check now. Fynvi checks GitHub with
 
 Build with stable Rust targeting x86_64-pc-windows-msvc and the Windows SDK. Use cargo build --release --locked and cargo test --release --locked. Tests need the media and web runtimes. Set LUMA_BENCH=1 to include synthetic Home scroll timing. LUMA_SIGNED_TEST can point at a matching release executable with its adjacent signature to exercise the signature checks.
 
-The source includes the public verification key and the signing script. The private key stays in the publisher workspace under work\publisher.dpapi protected by Windows DPAPI. Keep it private. Future standalone executable builds in that workspace can be signed with `.\sign-release.ps1 -Exe <path> -Version X.Y.Z`. For a Windows installer use `.\sign-release.ps1 -Exe <setup-path> -Version X.Y.Z -Installer` and upload the adjacent `.sig` asset alongside the installer. Optional `-KeyFile` points at the existing DPAPI-protected publisher key if it lives outside the repository. Never upload that file. This detached signature is not Windows Authenticode. A new publisher must initialise a separate key pair in a separate source tree without an existing public key before compiling the first release. Existing builds will only trust their original key.
+The source includes the public verification key and the signing script. The private key stays in the publisher workspace under work\publisher.dpapi protected by Windows DPAPI. Keep it private. Future standalone executable builds in that workspace can be signed with `.\sign-release.ps1 -Exe <path> -Version X.Y.Z`. For a Windows installer use `.\sign-release.ps1 -Exe <setup-path> -Version X.Y.Z -Installer` and upload the adjacent `.sig` asset alongside the installer. Optional `-KeyFile` points at the existing DPAPI-protected publisher key if it lives outside the repository. Never upload that file. Preview versions use X.Y.Z-beta.N or X.Y.Z-rc.N and must be published on GitHub as pre-releases. Before publishing, run `.\verify-release.ps1 -Installer <setup-path> -Version X.Y.Z` with the installer, its `.sig` and `Fynvi-X.Y.Z-SHA256.txt` in one folder. GitHub Actions writes the SHA-256 file with each build and repeats the verification when a release is published. This detached signature is not Windows Authenticode. A new publisher must initialise a separate key pair in a separate source tree without an existing public key before compiling the first release. Existing builds will only trust their original key.
 
 ## Artwork sources
 

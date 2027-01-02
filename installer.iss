@@ -34,7 +34,8 @@ ArchiveExtraction=full
 SetupLogging=yes
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion={#AppVersion}.0
+; Windows accepts numbers only here, so a preview drops its -beta.N or -rc.N.
+VersionInfoVersion={#Copy(AppVersion, 1, Pos("-", AppVersion + "-") - 1)}.0
 VersionInfoProductName=Fynvi
 VersionInfoDescription=Fynvi Windows Setup
 
@@ -114,9 +115,40 @@ begin
     (CompareText(RemoveBackslashUnlessRoot(PreviousPath), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0);
 end;
 
-function InitializeSetup: Boolean;
+{ Order versions as the app does: beta, then rc, then the full release. }
+function VersionRank(const Value: String): Int64;
+var Dash, Stage: Integer; Pre: String;
+begin
+  Dash := Pos('-', Value);
+  Stage := 65535;
+  if Dash > 0 then begin
+    Pre := Copy(Value, Dash + 1, Length(Value));
+    Stage := StrToIntDef(Copy(Pre, Pos('.', Pre) + 1, Length(Pre)), 0);
+    if Pos('rc', Pre) = 1 then Stage := Stage + 40000
+    else if Pos('beta', Pre) = 1 then Stage := Stage + 20000;
+  end else
+    Dash := Length(Value) + 1;
+  if not StrToVersion(Copy(Value, 1, Dash - 1) + '.' + IntToStr(Stage), Result) then
+    Result := 0;
+end;
+
+{ Reinstalling the same version stays allowed, as it is how Fynvi is repaired.
+  Silent setup answers No. }
+function DowngradeAccepted: Boolean;
+var Installed: String;
 begin
   Result := True;
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{BEE54591-E0D5-4A2B-B094-F34BBBAC342C}_is1', 'DisplayVersion', Installed) and
+    (ComparePackedVersion(VersionRank(Installed), VersionRank('{#AppVersion}')) > 0) then begin
+    Log('Newer version installed: ' + Installed);
+    Result := SuppressibleMsgBox('Fynvi ' + Installed + ' is installed, which is newer than this setup ({#AppVersion}).' + #13#10 + #13#10 + 'Replace it with the older version?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  end;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := DowngradeAccepted;
+  if not Result then Exit;
   { A machine-wide installer cannot safely remove an old per-user MSI in every
     elevation context. Avoid silently leaving two registered installations. }
   if FileExists(ExpandConstant('{localappdata}\Programs\Luma\Luma.exe')) then begin

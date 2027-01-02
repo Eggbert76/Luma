@@ -772,6 +772,25 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.settings_state.update_available);
     u.render(&Brush(mem), 1440, 800);
     assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::ReleasePage)));
+    // A failed download says why, and can be retried in place.
+    u.settings_state.downloading = true;
+    u.settings_state.checking = true;
+    u.tx.send(Msg::Downloaded(serial, Err("No signature".into())))
+        .unwrap();
+    u.poll();
+    assert_eq!(u.settings_state.update_status, "No signature");
+    assert!(u.settings_state.update_failed && u.settings_state.update_available);
+    u.render(&Brush(mem), 1440, 800);
+    assert!(u.hits.iter().any(|(_, a)| matches!(a, Act::DownloadUpdate)));
+    // Changing channel drops the other channel's offer and late replies.
+    assert!(!u.hub.enabled("preview_updates"));
+    u.action(Act::ConfigToggle("preview_updates"));
+    assert!(u.hub.enabled("preview_updates") && !u.settings_state.update_available);
+    u.settings_state.checking = true;
+    u.settings_update_result(serial, Ok(("v99.0.0".into(), true)));
+    assert!(!u.settings_state.update_available);
+    u.settings_state.checking = false;
+    u.action(Act::ConfigToggle("preview_updates"));
     u.action(Act::SettingsPage(settings::Category::Integrations));
     u.hub.config["discord"] = Value::Null;
     assert!(!u.hub.enabled("discord"));
