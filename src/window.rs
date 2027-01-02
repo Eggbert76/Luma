@@ -1472,12 +1472,19 @@ unsafe fn resize_check(h: HWND, state: &RefCell<View>) {
         };
         SendMessageW(h, WM_DPICHANGED, dpi, &to as *const RECT as isize);
         let v = state.borrow();
+        // Windows holds the window to a screen that is smaller than this.
+        let (w, b) = (
+            w.min(GetSystemMetrics(SM_CXMAXTRACK)),
+            b.min(GetSystemMetrics(SM_CYMAXTRACK)),
+        );
         assert_eq!(pixels(h), (w, b));
-        assert_eq!(v.buffer.rendered, (1180, 774));
+        let mut units = RECT::default();
+        scale::client(h, &mut units);
+        assert_eq!(v.buffer.rendered, (units.right, units.bottom));
         let edge = scale::in_pixels(v.buffer.dc, || GetPixel(v.buffer.dc, w - 2, b - 2));
         assert_eq!(edge, rgb(style::tone(BG)), "margins are filled at {dpi}");
         let settings = v.ui.hits.iter().find(|(_, a)| matches!(a, Act::Settings));
-        assert_eq!(settings.unwrap().0[0], 1180 - 174);
+        assert_eq!(settings.unwrap().0[0], units.right - 174);
     }
     // A hidden parent lets Windows really maximise and restore the child
     // without displaying the test on the user's desktop.
