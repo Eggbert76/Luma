@@ -2859,8 +2859,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let logo = hub::image_path(v, "Logo", "maxWidth=1280&format=Png");
         let available = v["ImageTags"]["Logo"].is_string();
         if !available || !matches!(self.art.get(&logo), Some(Some(_))) {
+            // Letters such as g reach below a box as low as the smallest one.
             d.label(
-                [left, logo_top, logo_w, logo_h - offset],
+                [left, logo_top - 4, logo_w, logo_h - offset + 8],
                 txt(v, "Name"),
                 (logo_h * 62 / 100).clamp(34, 100),
                 FG,

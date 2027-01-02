@@ -1479,6 +1479,10 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
     eprintln!(
         "{name} {pw}x{ph}: mean difference {mean:.3} of 255, {far:.3}% above 24, text shifts {shifts:?}"
     );
+    if std::env::var_os("LUMA_PREVIEW").is_some() {
+        dump(mem, pw, ph, &format!("{name}-processor-"));
+        dump(canvas.dc, pw, ph, &format!("{name}-direct2d-"));
+    }
     // Wine lacks Segoe UI and blends transparent gradients wrongly.
     if std::env::var_os("WINEPREFIX").is_none() {
         assert!(mean < 3. && far < 3., "{name} {w}x{h} looks different");
@@ -1486,10 +1490,6 @@ unsafe fn both_paths(u: &mut Ui, mem: HDC, w: i32, h: i32, name: &str) {
             shifts.keys().all(|(dx, dy)| *dy == 0 && dx.abs() < 2),
             "{name} {w}x{h} moved text"
         );
-    }
-    if std::env::var_os("LUMA_PREVIEW").is_some() {
-        dump(mem, pw, ph, &format!("{name}-processor-"));
-        dump(canvas.dc, pw, ph, &format!("{name}-direct2d-"));
     }
     if std::env::var_os("LUMA_BENCH").is_some() {
         let time = |draw: &mut dyn FnMut()| {

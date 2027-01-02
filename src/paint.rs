@@ -34,13 +34,24 @@ pub(crate) fn text_weight(size: i32, bold: bool) -> i32 {
         600
     }
 }
+/// Away from 100%, text has room for the real semibold. At 100%, Windows
+/// thickens the regular weight by one pixel, which is what 4.4 looks like.
+pub(crate) fn real_semibold() -> bool {
+    scale::factor() != 1.
+}
 pub unsafe fn font(size: i32, bold: bool) -> HFONT {
+    let weight = text_weight(size, bold);
+    let family = if weight == 600 && real_semibold() {
+        "Segoe UI Semibold"
+    } else {
+        "Segoe UI"
+    };
     CreateFontW(
         -size,
         0,
         0,
         0,
-        text_weight(size, bold),
+        weight,
         0,
         0,
         0,
@@ -49,10 +60,10 @@ pub unsafe fn font(size: i32, bold: bool) -> HFONT {
         0,
         5,
         0,
-        w("Segoe UI").as_ptr(),
+        w(family).as_ptr(),
     )
 }
-struct FontCache(std::collections::HashMap<(i32, bool), HFONT>);
+struct FontCache(std::collections::HashMap<(i32, bool, bool), HFONT>);
 impl Drop for FontCache {
     fn drop(&mut self) {
         unsafe {
@@ -66,12 +77,13 @@ thread_local! { static LABEL_FONTS: std::cell::RefCell<FontCache> = std::cell::R
 unsafe fn label_font(size: i32, bold: bool) -> HFONT {
     LABEL_FONTS.with(|cache| {
         let mut c = cache.borrow_mut();
-        if c.0.len() >= 96 && !c.0.contains_key(&(size, bold)) {
+        let key = (size, bold, real_semibold());
+        if c.0.len() >= 96 && !c.0.contains_key(&key) {
             for (_, f) in c.0.drain() {
                 DeleteObject(f);
             }
         }
-        *c.0.entry((size, bold)).or_insert_with(|| font(size, bold))
+        *c.0.entry(key).or_insert_with(|| font(size, bold))
     })
 }
 fn visible(dc: HDC, [x, y, w, h]: Box4) -> bool {

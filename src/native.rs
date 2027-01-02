@@ -184,12 +184,14 @@ pub unsafe fn image(
     });
 }
 
+/// Edges lie on whole pixels at any scaling, as they do on the processor path.
 fn rect([x, y, w, h]: Rect) -> D2D_RECT_F {
+    let snap = |v: i32| scale::px(v) as f32 / scale::factor();
     D2D_RECT_F {
-        left: x as f32,
-        top: y as f32,
-        right: (x + w) as f32,
-        bottom: (y + h) as f32,
+        left: snap(x),
+        top: snap(y),
+        right: snap(x + w),
+        bottom: snap(y + h),
     }
 }
 fn color(argb: u32) -> D2D1_COLOR_F {
@@ -396,7 +398,7 @@ impl NativeRenderer {
             family,
             None,
             DWRITE_FONT_WEIGHT(match crate::paint::text_weight(key.size, key.bold) {
-                600 if key.compatible => 400,
+                600 if key.compatible && !crate::paint::real_semibold() => 400,
                 weight => weight,
             }),
             DWRITE_FONT_STYLE_NORMAL,
@@ -436,7 +438,10 @@ impl NativeRenderer {
     /// GDI finds no semibold in the Segoe UI family, so it thickens the regular
     /// weight: each letter is a pixel wider and is smeared by that pixel.
     fn thickened(key: FontKey) -> bool {
-        key.compatible && !key.icon && crate::paint::text_weight(key.size, key.bold) == 600
+        !crate::paint::real_semibold()
+            && key.compatible
+            && !key.icon
+            && crate::paint::text_weight(key.size, key.bold) == 600
     }
     /// One line as GDI sets it, with whole-pixel advances, and its indent.
     unsafe fn line(
@@ -464,7 +469,7 @@ impl NativeRenderer {
         if Self::thickened(key) {
             line.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
                 0.,
-                1. / scale::factor(),
+                1.,
                 0.,
                 DWRITE_TEXT_RANGE {
                     startPosition: 0,
@@ -575,7 +580,7 @@ impl NativeRenderer {
                                     &self.brush,
                                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                 );
-                                origin.startPoint.X += 1. / scale::factor();
+                                origin.startPoint.X += 1.;
                             }
                             continue;
                         }
@@ -669,11 +674,16 @@ impl NativeRenderer {
                         };
                         image.used = frame;
                         let (w, h) = image.size;
+                        // Neighbours of one size may differ by a pixel in `rect`.
+                        let s = scale::factor();
+                        let mut area = rect(*r);
+                        area.right = area.left + scale::px(r[2]) as f32 / s;
+                        area.bottom = area.top + scale::px(r[3]) as f32 / s;
                         let exact = (scale::px(r[2]), scale::px(r[3])) == (w, h);
                         if *radius <= 0. {
                             self.target.DrawBitmap(
                                 &image.bitmap,
-                                Some(&rect(*r)),
+                                Some(&area),
                                 *opacity,
                                 if exact {
                                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
@@ -692,14 +702,14 @@ impl NativeRenderer {
                         });
                         let mut place = Default::default();
                         image.brush.GetTransform(&mut place);
-                        place.M11 = r[2] as f32 / w as f32;
-                        place.M22 = r[3] as f32 / h as f32;
-                        place.M31 = r[0] as f32;
-                        place.M32 = r[1] as f32;
+                        place.M11 = (area.right - area.left) / w as f32;
+                        place.M22 = (area.bottom - area.top) / h as f32;
+                        place.M31 = area.left;
+                        place.M32 = area.top;
                         image.brush.SetTransform(&place);
                         self.target.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: rect(*r),
+                                rect: area,
                                 radiusX: *radius,
                                 radiusY: *radius,
                             },

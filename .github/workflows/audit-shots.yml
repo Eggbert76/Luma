@@ -1,4 +1,4 @@
-name: Interface audit screenshots (temporary)
+name: Interface audit screenshots (temporary, again)
 on:
   push:
     branches: [claude/project-thread-i6pt8z]
