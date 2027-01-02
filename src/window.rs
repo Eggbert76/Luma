@@ -335,7 +335,9 @@ pub unsafe fn launch() {
         art_retry: Default::default(),
         art_retry_visible: None,
         gen: 0,
-        jobs: 0,
+        art_jobs: Default::default(),
+        art_serial: 0,
+        art_wanted: vec![],
         sky: Image::dusk(),
     };
     if !cfg!(test) {

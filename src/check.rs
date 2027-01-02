@@ -259,8 +259,9 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     // A failed request must release its in-flight slot, not leave a permanent placeholder.
     let missing = "/Items/fixture/Images/Primary".to_owned();
     u.art.insert(missing.clone(), None);
-    u.jobs += 1;
-    u.tx.send(Msg::Art(u.gen, missing.clone(), vec![])).unwrap();
+    let cancel = Default::default();
+    u.art_jobs.insert(missing.clone(), ArtJob { id: 1, cancel });
+    u.tx.send(Msg::Art(1, missing.clone(), None)).unwrap();
     u.poll();
     assert!(
         !u.art.contains_key(&missing),
@@ -346,7 +347,7 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
         for (r, _) in cards {
             assert!(r[0] >= 0 && r[0] + r[2] <= width)
         }
-        assert_eq!(u.jobs, 0);
+        assert!(u.art_jobs.is_empty());
     }
     let mut shows = vec![];
     for (i, name) in ["Meridian Signal", "The Juniper Letters"]
@@ -858,6 +859,8 @@ pub unsafe fn frame(h: HWND, u: &mut Ui, a: i32, b: i32) {
     assert!(u.spotlight.is_none() && !u.preview.selected());
     assert!(!u.hits.iter().any(|(_, a)| matches!(a, Act::Trailer)));
     title_backdrop_follows_every_input(u, mem);
+    artwork_slots_follow_the_page(u);
+    prepared_artwork_matches_first_paint(mem);
     u.hub.data = json!({"episodes":[{"Id":"episode0","Name":"Pilot","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1},{"Id":"episode1","Name":"Return","Type":"Episode","ParentIndexNumber":2,"IndexNumber":1}],"similar":[]});
     u.render(&Brush(mem), 936, 555);
     assert!(u
@@ -1059,6 +1062,84 @@ unsafe fn pixels(mem: HDC, width: i32, height: i32) -> Vec<u32> {
         .flat_map(|y| copy.row(y, width).to_vec())
         .map(|p| p & 0xffffff)
         .collect()
+}
+unsafe fn artwork_slots_follow_the_page(u: &mut Ui) {
+    use std::sync::atomic::Ordering;
+    const AT: Box4 = [0, 0, 64, 36];
+    let saved = std::mem::take(&mut u.art);
+    u.art_jobs.clear();
+    u.art_retry.clear();
+    u.art_fades.clear();
+    // Five downloads from the page being left, none of which ever reply.
+    let mut left = vec![];
+    for id in 0..5 {
+        let (key, cancel) = (format!("/left{id}"), std::sync::Arc::default());
+        left.push((key.clone(), std::sync::Arc::clone(&cancel)));
+        u.art.insert(key.clone(), None);
+        u.art_jobs.insert(key, ArtJob { id, cancel });
+    }
+    u.art_serial = 5;
+    // Still on screen: new artwork waits its turn.
+    for (key, _) in &left {
+        u.request_art(key.clone(), AT, false);
+    }
+    u.request_art("/next0".into(), AT, false);
+    u.start_art();
+    assert!(!u.art_jobs.contains_key("/next0"));
+    assert!(left.iter().all(|(_, c)| !c.load(Ordering::Acquire)));
+    // Page changed: the first five drawn start at once, the sixth waits.
+    for n in 0..6 {
+        u.request_art(format!("/next{n}"), AT, false);
+    }
+    u.start_art();
+    assert_eq!(u.art_jobs.len(), 5);
+    assert!((0..5).all(|n| u.art_jobs.contains_key(&format!("/next{n}"))));
+    assert!(left.iter().all(|(_, c)| c.load(Ordering::Acquire)));
+    assert!(left.iter().all(|(key, _)| !u.art.contains_key(key)));
+    // A late reply from the old page is dropped and frees nobody's slot.
+    u.tx.send(Msg::Art(0, left[0].0.clone(), Some(sample_art())))
+        .unwrap();
+    u.poll();
+    assert!(!u.art.contains_key(&left[0].0));
+    // Leaving the library entirely frees every slot.
+    u.begin_load();
+    assert!(u.art_jobs.is_empty() && u.art.is_empty());
+    u.load_cancel = None;
+    u.busy = false;
+    // A long browse settles at the limit instead of growing.
+    let browse = |u: &mut Ui, from: u64, n: u64| {
+        for id in from..from + n {
+            let (key, cancel) = (format!("/browse{id}"), Default::default());
+            u.art_jobs.insert(key.clone(), ArtJob { id, cancel });
+            u.tx.send(Msg::Art(id, key, Some(sample_art()))).unwrap();
+        }
+        u.poll();
+    };
+    browse(u, 1000, 300);
+    thread::sleep(std::time::Duration::from_millis(450));
+    browse(u, 2000, 1);
+    assert!(u.art.len() <= 112, "{} images kept", u.art.len());
+    assert!(u.art.contains_key("/browse2000"));
+    u.art = saved;
+    u.art_fades.clear();
+    u.art_retry.clear();
+}
+/// Scaling in the loader must give the same picture as scaling while painting.
+unsafe fn prepared_artwork_matches_first_paint(mem: HDC) {
+    for resume in [false, true] {
+        for (w, h) in [(240, 135), (1472, 480)] {
+            let (lazy, ready) = (sample_art(), sample_art());
+            ready.prepare((w, h, resume));
+            let bytes = ready.pixel_bytes();
+            Brush(mem).panel([0, 0, w, h], 0xff00ff, 0);
+            lazy.show_card(mem, [0, 0, w, h], resume);
+            let expected = pixels(mem, w, h);
+            Brush(mem).panel([0, 0, w, h], 0xff00ff, 0);
+            ready.show_card(mem, [0, 0, w, h], resume);
+            assert_eq!(ready.pixel_bytes(), bytes, "painting must reuse it");
+            assert!(pixels(mem, w, h) == expected, "{w}x{h} resume {resume}");
+        }
+    }
 }
 /// Each step renders over the previous step's cached backdrop, then from
 /// scratch. Any input missing from the cache key shows up as stale pixels.
