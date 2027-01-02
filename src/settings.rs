@@ -675,8 +675,8 @@ impl Ui {
                     self.hub.enabled("auto_cinema")
                 );
                 toggle!(
-                    "Remember series languages",
-                    "Reuse audio and subtitle choices for each series.",
+                    "Remember track languages",
+                    "Reuse audio and subtitle choices for each series or film.",
                     Act::ConfigToggle("series_tracks"),
                     self.hub.enabled("series_tracks")
                 );
