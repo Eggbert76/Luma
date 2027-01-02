@@ -361,6 +361,7 @@ impl Ui {
             return;
         };
         let (generation, cancel) = self.begin_load();
+        timing::mark("load_start", 0);
         api.cancel = Some(cancel);
         self.art.retain(|_, img| img.is_some());
         self.status = "Loading from Jellyfin…".into();
@@ -1027,6 +1028,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             }
             Act::Play(start) => {
                 if let (Some(a), Some(v)) = (self.api.clone(), self.detail.clone()) {
+                    timing::mark("play_request", 0);
                     self.cancel_load();
                     self.busy = true;
                     let (mut deck, mut port) =
@@ -1359,6 +1361,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         self.busy = false;
                         self.limit = self.limit.max(self.scroll);
                         self.status.clear();
+                        timing::mark("load_cached", 0);
                         self.sections = rows;
                         self.feature = 0;
                     }
@@ -1369,6 +1372,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     }
                     self.busy = false;
                     self.status.clear();
+                    let code = if result.is_ok() {
+                        "load_done"
+                    } else {
+                        "load_failed"
+                    };
+                    timing::mark(code, 0);
                     match result {
                         Ok(rows) => {
                             if self.sections.is_empty()
@@ -2347,12 +2356,9 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     let progress = pos(v);
                     if hot && !resume {
                         let fade = (ch / 2).min(148);
-                        let saved = SaveDC(d.0);
-                        let clip = CreateRoundRectRgn(x, y, x + cw + 1, y + ch + 1, 20, 20);
-                        SelectClipRgn(d.0, clip);
+                        let saved = d.round_clip([x, y, cw, ch], 20);
                         d.wash([x, y + ch - fade, cw, fade], 0x00050911, 0xff050911, true);
-                        RestoreDC(d.0, saved);
-                        DeleteObject(clip);
+                        d.unclip(saved);
                     }
                     if hot && !resume {
                         if let Some(score) = v["CommunityRating"].as_f64().filter(|n| *n > 0.) {
@@ -3293,6 +3299,30 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             self.hero_cache = Some(cache);
         }
     }
+    /// Whether the next frame can be drawn by Direct2D alone: a library grid or
+    /// a title page without the search field or a surface that blurs the page.
+    pub unsafe fn native_page(&self) -> bool {
+        let search = self.edits[3];
+        self.api.is_some()
+            && self.hub.ctx.popup.is_none()
+            && !self.quick
+            && !self.welcome
+            && (self.detail.is_some()
+                || matches!(
+                    self.stack.last(),
+                    Some((Page::Browse(..) | Page::Series(..), _))
+                ) && GetFocus() != search
+                    && GetWindowTextLengthW(search) == 0)
+    }
+    /// Pull back a page that became shorter than its scroll position.
+    pub fn past_end(&mut self) -> bool {
+        let past = !self.busy && self.scroll > self.limit;
+        if past {
+            self.scroll = self.limit;
+            self.target = self.limit;
+        }
+        past
+    }
     pub fn scrolling(&self) -> bool {
         if self.activity.open || self.web_home.is_some() {
             return false;
@@ -3494,7 +3524,8 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         let loaded = image.is_some();
         // Fades change every frame, and resizing draws a low-quality stretch.
-        if self.art_fades.contains_key(&art) || RESIZING.get() {
+        // The graphics device composes the layers each frame.
+        if self.art_fades.contains_key(&art) || RESIZING.get() || d.0.is_null() {
             self.draw_title_backdrop(d, r, below, art, hue);
             return;
         }
@@ -3557,9 +3588,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             self.sky.show(d.0, rect);
         }
         self.image(d, rect, key);
-        let saved = SaveDC(d.0);
-        let clip = CreateRectRgn(x, top_edge, x + a, y + b);
-        SelectClipRgn(d.0, clip);
+        let saved = d.clip([x, top_edge, a, art_h]);
         d.wash(
             [x, top_edge, a * 86 / 100, art_h],
             0xff000000 | color,
@@ -3583,8 +3612,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             d.wash([x, 0, a, 192], 0xeb000000 | tint, tint, true);
             d.wash([x, 0, a, 104], 0x73000000 | tint, tint, true);
         }
-        RestoreDC(d.0, saved);
-        DeleteObject(clip);
+        d.unclip(saved);
         d.wash(
             [x, y + b, a, below],
             0xff000000 | shore,

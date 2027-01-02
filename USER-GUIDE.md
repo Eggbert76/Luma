@@ -149,7 +149,7 @@ The Windows taskbar preview provides back ten seconds, pause or play and forward
 
 ## Settings and services
 
-The gear opens Settings. Settings includes six accent colours, preview rotation, automatic next episode, controller and GPU presentation switches, Seerr address, Discord Rich Presence and automatic update folder. Direct2D presents the native interface on supported hardware. Layout, gradients, text and preview composition still use CPU rendering. GDI handles unsupported devices, resizing and text entry.
+The gear opens Settings. Settings includes six accent colours, preview rotation, automatic next episode, controller and GPU presentation switches, Seerr address, Discord Rich Presence and automatic update folder. On supported hardware, Direct2D draws Settings, library grids and title pages, and presents the other screens. Home, menus and preview composition still use CPU rendering. GDI handles unsupported devices, resizing and text entry.
 
 Set your own Seerr address under More settings before opening Seerr. Type a title in search and choose Explore then Search or request in Seerr. Use Seerr requests to review availability and download progress exposed by your installation. Seerr controls login, requests, permissions and progress. Fynvi does not receive your Seerr API key or submit requests automatically. Your PC needs network access to your configured Seerr server and a trusted certificate.
 

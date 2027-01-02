@@ -88,6 +88,7 @@ impl Effects {
             let elapsed = start.elapsed().as_millis();
             if reduced() || elapsed >= SPLASH_TOTAL_MS {
                 self.startup = None;
+                crate::timing::mark("splash_done", 0);
                 if !reduced() {
                     self.transition = Some(Instant::now());
                 }
@@ -236,11 +237,10 @@ pub unsafe fn shimmer(d: &Brush, [x, y, w, h]: Box4) {
     if !reduced() {
         let f = (windows_sys::Win32::System::SystemInformation::GetTickCount64() % 1400) as i32;
         let t = x + f * (w + 160) / 1400 - 80;
-        let saved = SaveDC(d.0);
-        IntersectClipRect(d.0, x + 4, y + 4, x + w - 4, y + h - 4);
+        let saved = d.clip([x + 4, y + 4, w - 8, h - 8]);
         d.wash([t - 80, y, 80, h], 0x00ffffff, 0x12ffffff, false);
         d.wash([t, y, 80, h], 0x12ffffff, 0x00ffffff, false);
-        RestoreDC(d.0, saved);
+        d.unclip(saved);
     }
 }
 
