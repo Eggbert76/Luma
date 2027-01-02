@@ -12,9 +12,9 @@ public static class S {
 $z = [IntPtr]::Zero
 $app = Start-Process $Exe -PassThru
 Start-Sleep 5
-$h = [S]::FindWindowExW($z, $z, 'FynviWindow', $null)
+$h = [S]::FindWindowExW($z, $z, 'FynviWindow', [NullString]::Value)
 $edits = @(); $e = $z
-while (($e = [S]::FindWindowExW($h, $e, 'EDIT', $null)) -ne $z) { $edits += $e }
+while (($e = [S]::FindWindowExW($h, $e, 'EDIT', [NullString]::Value)) -ne $z) { $edits += $e }
 $pw = 0..($edits.Count-1) | Where-Object { [S]::GetWindowLongW($edits[$_], -16) -band 0x20 }
 Write-Host "edits $($edits.Count), password at $pw"
 # Children are listed in creation order (password is third) or reversed (second of four).
