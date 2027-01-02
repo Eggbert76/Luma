@@ -64,7 +64,8 @@ figcaption{color:var(--dim);font-size:14px;padding-top:14px}
 
 .play{background:#221d47}
 .split{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:32px 72px;align-items:start}
-.bar{width:100%;min-height:84px;object-fit:cover;border-radius:20px;margin-block:44px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:40px}
+.play .shot{margin-block:40px 48px}
 .play .dim{color:#c9c5e6}
 .play p+p{margin-top:16px}
 dl{margin:0;display:grid;gap:0}
@@ -94,6 +95,7 @@ footer nav{flex-wrap:wrap;padding:0}
 footer p{max-width:90ch}
 
 @media(max-width:900px){.moon{right:-90px;opacity:.6}.feat{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){.pair{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:600px){
   .feat{grid-template-columns:minmax(0,1fr);gap:28px}
   .hero nav a:not(.brand):not(.keep){display:none}
@@ -132,8 +134,8 @@ footer p{max-width:90ch}
       <p class="small">Windows 10 (1809 or later) or Windows 11, 64-bit. You need your own Jellyfin server.</p>
     </div>
     <figure>
-      <img class="shot" src="home.png" width="1440" height="800" alt="Fynvi home screen with a large spotlight title, a Continue watching row and a Recently added row">
-      <figcaption>The titles and artwork shown are made up for demonstration.</figcaption>
+      <img class="shot" src="home.webp" width="1600" height="900" alt="Fynvi home screen with a large spotlight title above the Continue watching and Next up rows">
+      <figcaption>Fynvi 4.4. The titles and artwork in these pictures are made up for demonstration.</figcaption>
     </figure>
   </div>
 </header>
@@ -142,6 +144,10 @@ footer p{max-width:90ch}
 <section class="band" id="features">
   <div class="in">
     <h2>Find something to watch</h2>
+    <div class="pair">
+      <img class="shot" loading="lazy" src="library.webp" width="1600" height="900" alt="Movies page showing two rows of film posters">
+      <img class="shot" loading="lazy" src="title.webp" width="1600" height="900" alt="Series page with artwork, a resume button, a season picker and a row of episodes">
+    </div>
     <div class="feat">
       <div><h3>A home screen that moves</h3><p>The spotlight plays muted previews of titles from your library, above Continue watching, recent additions and recommendations.</p></div>
       <div><h3>Pick up where you left off</h3><p>Resume a film or episode straight from its card. Each one shows how many minutes are left.</p></div>
@@ -156,7 +162,7 @@ footer p{max-width:90ch}
 <section class="band play" id="playback">
   <div class="in">
     <h2>Playback is built in</h2>
-    <img class="bar" src="player.png" width="1320" height="98" alt="Fynvi playback controls: timeline, finish time, skip, play, volume, subtitles, picture-in-picture and fullscreen">
+    <img class="shot" loading="lazy" src="player.webp" width="1528" height="857" alt="A film playing in Fynvi with controls for the timeline, finish time, skip, pause, volume, audio, subtitles, picture-in-picture and fullscreen">
     <div class="split">
       <div>
         <p>Fynvi plays video through libmpv, so there is no second player to install. It asks for Direct Play first and falls back to remuxing or transcoding when your server offers them.</p>

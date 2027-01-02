@@ -27,7 +27,7 @@ Fynvi (formerly Luma) brings a responsive, cinematic library and an integrated d
 - Five themes, a responsive settings hub, reduced motion, monitor-aware high-refresh scrolling, GPU presentation where supported, optional Seerr integration and Discord Rich Presence.
 - Live server playback activity with playback method and progress, plus embedded Jellyfin administration for administrators.
 
-![Fynvi floating playback console with seek, volume and subtitle controls](docs/player.png)
+![A film playing in Fynvi with the floating playback console](docs/player.png)
 
 Screenshots use fictional demonstration data and original placeholder artwork. No films, television episodes or recordings are distributed.
 
