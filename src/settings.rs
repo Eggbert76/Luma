@@ -140,6 +140,7 @@ impl Ui {
             false,
         );
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn settings_row(
         &mut self,
         d: &Brush,
