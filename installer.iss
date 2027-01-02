@@ -1,7 +1,7 @@
-; Fynvi 4.4.0 - traditional, machine-wide Windows setup.
+; Fynvi 4.4.1 - traditional, machine-wide Windows setup.
 ; Runtime files are downloaded from their publishers during setup and never
 ; bundled/rehosted by Fynvi. Their digests match runtime.ps1.
-#define AppVersion "4.4.0"
+#define AppVersion "4.4.1"
 
 [Setup]
 AppId={{BEE54591-E0D5-4A2B-B094-F34BBBAC342C}

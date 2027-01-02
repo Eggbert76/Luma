@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 4.4.1 - Reliability
 
+- Repeat a library request once when the connection drops before the server replies. Changes, such as marking an item watched, are never sent twice.
+- Keep a copy of settings and the local watchlist from the last good start. If the settings file is damaged, restore that copy and keep the damaged file, instead of silently starting from defaults.
+- Stop a title page's remaining requests when you leave it.
 - Update serde_json and serde to fix three published security advisories, including a stack overflow when parsing untrusted server responses.
 - Check dependencies against the RustSec advisory database on every change and daily. Clippy warnings now fail the build.
 
