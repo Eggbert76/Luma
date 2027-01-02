@@ -698,3 +698,37 @@ impl NativeRenderer {
         ok && end
     }
 }
+
+#[test]
+fn probe_tmp() {
+    unsafe {
+        let dc = GetDC(null_mut());
+        let (w, h) = (56, 23);
+        for size in [15, 17] {
+            for bold in [true, false] {
+                for direct in [false, true] {
+                    let mut c = window::Surface::new(dc);
+                    assert!(c.reserve(dc, w, h));
+                    PatBlt(c.dc, 0, 0, w, h, BLACKNESS);
+                    if direct {
+                        let mut t = NativeRenderer::to_memory(c.dc, (w, h)).unwrap();
+                        let s = record_compatible(w, h, || {
+                            let d = Brush::native();
+                            d.soft_panel([0, 0, w, h], 0xff000000, 0);
+                            d.label([2, 0, 200, h], "Meridian", size, 0xffffff, bold, false);
+                        });
+                        assert!(t.draw(&s));
+                    } else {
+                        Brush(c.dc).label([2, 0, 200, h], "Meridian", size, 0xffffff, bold, false);
+                    }
+                    GdiFlush();
+                    let px: String = (0..h)
+                        .flat_map(|y| c.row(y, w).to_vec())
+                        .map(|p| format!("{:x}{:x}{:x}", p >> 20 & 15, p >> 12 & 15, p >> 4 & 15))
+                        .collect();
+                    println!("::notice::probe {size} {bold} {direct} {px}");
+                }
+            }
+        }
+    }
+}
