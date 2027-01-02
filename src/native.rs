@@ -510,6 +510,31 @@ impl NativeRenderer {
                             self.target.FillRectangle(&r, &self.brush);
                         }
                     }
+                    Command::Ring {
+                        rect: r,
+                        argb,
+                        radius,
+                        width,
+                    } => {
+                        self.brush.SetColor(&color(*argb));
+                        let half = *width as f32 / 2.;
+                        let mut r = rect(*r);
+                        r.left += half;
+                        r.top += half;
+                        r.right -= half;
+                        r.bottom -= half;
+                        let radius = (*radius - half).max(0.);
+                        self.target.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: radius,
+                                radiusY: radius,
+                            },
+                            &self.brush,
+                            *width as f32,
+                            None,
+                        );
+                    }
                     Command::Text {
                         rect: r,
                         text,

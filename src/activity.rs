@@ -325,7 +325,7 @@ impl Ui {
             } else {
                 0.
             };
-            d.panel([a + 16, b + 99, bar, 4], 0x445061, 4);
+            d.panel([a + 16, b + 99, bar, 4], TRACK, 4);
             if progress > 0. {
                 d.panel(
                     [a + 16, b + 99, (bar as f64 * progress) as i32, 4],
@@ -577,7 +577,7 @@ impl Ui {
                 false,
             );
             let len = pw - 38;
-            d.panel([x + 19, yy + 74, len, 4], 0x464b58, 4);
+            d.panel([x + 19, yy + 74, len, 4], TRACK, 4);
             if s.duration > 0 {
                 d.panel(
                     [

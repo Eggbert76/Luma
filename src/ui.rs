@@ -157,7 +157,7 @@ pub struct ArtJob {
 pub struct TitleBackdrop {
     pub(crate) surface: window::Surface,
     // Artwork key, whether it is loaded, hue, theme base and geometry.
-    key: (String, bool, u32, u32, [i32; 6]),
+    key: (String, bool, u32, u32, [i32; 7]),
 }
 pub struct Ui {
     pub activity: activity::Activity,
@@ -1954,6 +1954,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                     (x + 13, y + 158 + i as i32 * 77, 318)
                 };
                 if i != 3 {
+                    d.panel([a - 13, b - 9, c + 26, 42], TRACK, 14);
                     d.panel([a - 12, b - 8, c + 24, 40], PANEL, 12);
                 }
                 let mut rc = RECT::default();
@@ -2389,7 +2390,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         );
                     }
                     if length > 0 && progress > 0 {
-                        d.panel([x + 10, y + ch - 12, cw - 20, 5], 0x363e48, 5);
+                        d.panel([x + 10, y + ch - 12, cw - 20, 5], TRACK, 5);
                         d.panel(
                             [
                                 x + 10,
@@ -2590,10 +2591,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                         h,
                     ],
                     if style::reduced() || self.scrolling() || self.mouse.0 >= width - 18 {
-                        0x444d5e
+                        TRACK
                     } else {
                         style::mix(
-                            0x444d5e,
+                            TRACK,
                             BG,
                             self.hub.fx.scroll_mark.map_or(0, |t| {
                                 ((t.elapsed().as_millis().saturating_sub(1220) * 100 / 230)
@@ -2863,6 +2864,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         let previewing = self.spotlight.is_some() && self.deck.is_none();
         // Keep the cinematic canvas dark while a clip buffers. If it fails or
         // the user explicitly stops it, restore the licensed library artwork.
+        let mut glare = 0;
         let show_art = !previewing || self.preview.failed || self.preview.stopped();
         if !show_art {
             if self.preview.selected() {
@@ -2874,11 +2876,11 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             } else {
                 "Primary"
             };
-            self.image(
-                d,
-                full,
-                hub::image_path(v, kind, "maxWidth=1920&quality=90"),
-            );
+            let art = hub::image_path(v, kind, "maxWidth=1920&quality=90");
+            if let Some(Some(image)) = self.art.get(&art) {
+                glare = image.glare();
+            }
+            self.image(d, full, art);
         }
         if show_art {
             let id = txt(v, "Id");
@@ -2903,6 +2905,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 style::palette().2
             };
             cinema_fade(d, full, (b / 3).max(170), style::mix(0x172436, hue, 25));
+            // Keep the navigation readable over pale artwork.
+            if glare > 150 {
+                d.wash([x, y, a, 150], 0x58090c12, 0x00090c12, true);
+            }
         }
         let pad = margin(a);
         let left = x + pad;
@@ -3126,15 +3132,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         }
         if count > 1 {
             for (i, icon) in [(0, 0xe76b), (1, 0xe76c)] {
-                let r = [x + a - pad - 96 + i * 48, y + b / 2 - 39, 48, 78];
-                d.glyph(
-                    r,
+                self.icon_button(
+                    d,
+                    [x + a - pad - 92 + i * 48, y + b / 2 - 22, 44, 44],
                     icon,
-                    20,
-                    if inside(r, self.mouse) { accent() } else { FG },
+                    Act::Spotlight((index + 2 * i - 1).rem_euclid(count)),
                 );
-                self.hits
-                    .push((r, Act::Spotlight((index + 2 * i - 1).rem_euclid(count))));
             }
             let gap = (a / 135).clamp(7, 18);
             let tile = ((a * 42 / 100 - gap * (count - 1)) / count).clamp(44, 98);
@@ -3151,10 +3154,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 let hot = inside(r, self.mouse);
                 let (name, key) = self.reels[i as usize].clone();
                 if hot || self.key_focus.is_some_and(|f| f[0] == r[0] && f[1] == r[1]) {
-                    hint = Some(name.clone());
+                    hint = Some((name.clone(), xx + w / 2));
                 }
                 if active {
-                    selected = Some(name.clone());
+                    selected = Some((name.clone(), xx + w / 2));
                 }
                 if active || hot {
                     d.soft_panel(
@@ -3169,7 +3172,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 }
                 self.image(d, r, key);
                 if active && self.preview.elapsed() > 0. {
-                    d.panel([xx + 7, row + th - 8, w - 14, 4], 0x263445, 4);
+                    d.panel([xx + 7, row + th - 8, w - 14, 4], TRACK, 4);
                     d.panel(
                         [
                             xx + 7,
@@ -3184,10 +3187,12 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 self.hits.push((r, Act::Spotlight(i)));
                 xx += w + gap;
             }
-            if let Some(name) = hint.or(selected) {
-                let span = ((tile + gap) * count - gap).max(220);
+            if let Some((name, middle)) = hint.or(selected) {
+                // Centred under its picture, kept inside the strip's right edge.
+                let span = (d.label_width(&name, 15, true) + 8).min(a / 2);
+                let at = (middle - span / 2).min(x + a - pad - span);
                 d.label(
-                    [x + a - pad - span, row + th + 6, span, 23],
+                    [at, row + th + 6, span, 23],
                     &name,
                     15,
                     FG,
@@ -3516,6 +3521,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         below: i32,
         art: String,
         hue: u32,
+        text_end: i32,
     ) {
         let image = self.art.get(&art).and_then(Option::as_ref);
         if let Some(image) = image {
@@ -3526,7 +3532,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         // Fades change every frame, and resizing draws a low-quality stretch.
         // The graphics device composes the layers each frame.
         if self.art_fades.contains_key(&art) || RESIZING.get() || d.0.is_null() {
-            self.draw_title_backdrop(d, r, below, art, hue);
+            self.draw_title_backdrop(d, r, below, art, hue, text_end);
             return;
         }
         let [x, y, a, b] = r;
@@ -3537,7 +3543,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             loaded,
             hue,
             style::palette().1,
-            [x, y, a, b, below, top],
+            [x, y, a, b, below, top, text_end],
         );
         let cache = match self.title_backdrop.take() {
             Some(cache) if cache.key == key => {
@@ -3548,10 +3554,10 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             old => {
                 let mut surface = old.map_or_else(|| window::Surface::new(d.0), |c| c.surface);
                 if !surface.reserve(d.0, x + a, height) {
-                    self.draw_title_backdrop(d, r, below, art, hue);
+                    self.draw_title_backdrop(d, r, below, art, hue, text_end);
                     return;
                 }
-                self.draw_title_backdrop(&Brush(surface.dc), r, below, art, hue);
+                self.draw_title_backdrop(&Brush(surface.dc), r, below, art, hue, text_end);
                 TitleBackdrop { surface, key }
             }
         };
@@ -3575,18 +3581,23 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         below: i32,
         key: String,
         hue: u32,
+        text_end: i32,
     ) {
         let base_colour = style::palette().1;
         // Extend only the art behind navigation, keeping text below the controls.
         let top_edge = if style::opaque() { y } else { 0 };
         let art_h = b + y - top_edge;
-        let color = style::mix(base_colour, hue, 34);
-        let shore = style::mix(base_colour, hue, 32);
+        let color = quiet(style::mix(base_colour, hue, 34), base_colour);
+        let shore = quiet(style::mix(base_colour, hue, 32), base_colour);
         d.panel([x, top_edge, a, art_h], base_colour, 0);
         let rect = [x - 16, top_edge, a + 32, art_h];
-        if !matches!(self.art.get(&key), Some(Some(_))) {
-            self.sky.show(d.0, rect);
-        }
+        let glare = match self.art.get(&key) {
+            Some(Some(art)) => art.glare(),
+            _ => {
+                self.sky.show(d.0, rect);
+                self.sky.glare()
+            }
+        };
         self.image(d, rect, key);
         let saved = d.clip([x, top_edge, a, art_h]);
         d.wash(
@@ -3601,6 +3612,14 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
             color,
             false,
         );
+        // Bright artwork shows through at the end of the text column: hold it
+        // down there, then let it clear. Dark artwork needs nothing extra.
+        let extra = veil(glare, 92, 24, color) << 24 | color;
+        if extra >> 24 > 0 {
+            let edge = text_end - x;
+            d.wash([x, top_edge, edge, art_h], extra, extra, false);
+            d.wash([x + edge, top_edge, a / 5, art_h], extra, color, false);
+        }
         d.wash(
             [x, y + b / 2, a, b - b / 2],
             shore,
@@ -3675,7 +3694,7 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
         if hue != base_colour && self.hub.enabled("dynamic_accent") {
             ART_ACCENT.set(Some(style::mix(hue, FG, 52)));
         }
-        self.show_title_backdrop(d, [x, y, a, b], below, key, hue);
+        self.show_title_backdrop(d, [x, y, a, b], below, key, hue, left + width);
         if ph > 0 {
             let px = x + inset;
             let lift = self
@@ -4004,6 +4023,28 @@ _=>self.action(Act::Go(Page::Browse(name,format!("ParentId={}&IncludeItemTypes=M
                 Act::ViewSeason,
                 false,
             );
+        }
+    }
+}
+/// Darken a page colour mixed from artwork until secondary text on it reaches
+/// 4.5:1. Colours that are dark enough stay exactly as they are.
+fn quiet(mut c: u32, base: u32) -> u32 {
+    while luminance(c) > 0.05 {
+        c = style::mix(c, base, 10);
+    }
+    c
+}
+#[test]
+fn title_page_text_stays_readable_on_any_artwork() {
+    let contrast = |a: u32, b: u32| (luminance(a) + 0.05) / (luminance(b) + 0.05);
+    for (_, base, ..) in style::LOOKS {
+        for hue in [0xffffff, 0xeef1f8, 0xfad7a1, 0xffff00, 0x00ff00, 0x203040] {
+            let page = quiet(style::mix(base, hue, 34), base);
+            assert!(contrast(DIM, page) >= 4.5, "{hue:06x} on {base:06x}");
+        }
+        assert_eq!(quiet(style::mix(base, 0x203040, 34), base), style::mix(base, 0x203040, 34));
+        for track in [TRACK, style::mix(style::LOOKS[1].2, FG, 40)] {
+            assert!(contrast(track, base) >= 3., "{track:06x} on {base:06x}");
         }
     }
 }

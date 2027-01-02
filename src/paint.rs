@@ -14,6 +14,8 @@ pub fn accent() -> u32 {
     [0x68ead1, 0xb69bff, 0x7dcaff, 0xffb981, 0xff92b8, 0xe1e4ed][COLOUR.get()]
 }
 pub const PANEL: u32 = 0x191f2a;
+/// Scrollbars, progress tracks and field outlines: at least 3:1 on every theme.
+pub const TRACK: u32 = 0x6b7488;
 pub type Box4 = [i32; 4];
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -122,8 +124,94 @@ impl CardDc {
         })
     }
 }
+/// Brightness of a colour from 0 to 255, weighted roughly as the eye sees it.
+pub fn brightness(c: u32) -> u32 {
+    ((c >> 16 & 255) * 2 + (c >> 8 & 255) * 5 + (c & 255)) / 8
+}
+/// Opacity of an extra layer of `tint` that brings artwork as bright as `glare`
+/// down to `target`, when `covered` percent of it is hidden already. Zero for
+/// artwork that is dark enough.
+pub fn veil(glare: u32, target: u32, covered: u32, tint: u32) -> u32 {
+    let tint = brightness(tint).min(target - 1);
+    if glare <= target {
+        return 0;
+    }
+    // The share of the artwork that may still show through both layers.
+    let share = 255 * (target - tint) / (glare - tint);
+    255u32.saturating_sub(share * 100 / (100 - covered))
+}
+#[test]
+fn veil_only_covers_bright_artwork() {
+    assert_eq!(veil(90, 96, 0, 0), 0);
+    assert_eq!(veil(120, 96, 25, 0), 0);
+    assert!(veil(255, 96, 25, 0) > veil(180, 96, 25, 0));
+    for tint in [0u32, 0x303030] {
+        let a = veil(255, 96, 0, tint);
+        let shown = (255 * (255 - a) + brightness(tint) * a) / 255;
+        assert!((93..=97).contains(&shown), "{shown}");
+    }
+}
+/// Relative luminance, as WCAG contrast uses it.
+pub fn luminance(c: u32) -> f32 {
+    let f = |shift: u32| {
+        let v = (c >> shift & 255) as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
+}
 pub struct Brush(pub HDC);
 impl Brush {
+    /// Outline drawn just inside `rect`, following its rounded corners.
+    pub unsafe fn ring(&self, [x, y, w, h]: Box4, argb: u32, corner: i32, width: i32) {
+        if w <= width || h <= width {
+            return;
+        }
+        let radius = corner.clamp(0, w.min(h)) as f32 / 2.;
+        if self.0.is_null() {
+            native::submit(fynvi_core::scene::Command::Ring {
+                rect: [x, y, w, h],
+                argb,
+                radius,
+                width,
+            });
+            return;
+        }
+        let (mut g, mut path, mut pen) = (null_mut(), null_mut(), null_mut());
+        if gp::GdipCreateFromHDC(self.0, &mut g) != 0 {
+            return;
+        }
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias8x8);
+        gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf);
+        let half = width as f32 / 2.;
+        let c = (2. * (radius - half)).max(1.);
+        let (x, y) = (x as f32 + half, y as f32 + half);
+        let (w, h) = ((w - width) as f32, (h - width) as f32);
+        if gp::GdipCreatePath(gp::FillModeWinding, &mut path) == 0
+            && gp::GdipCreatePen1(argb, width as f32, gp::UnitPixel, &mut pen) == 0
+        {
+            for (ax, ay, start) in [
+                (x, y, 180.),
+                (x + w - c, y, 270.),
+                (x + w - c, y + h - c, 0.),
+                (x, y + h - c, 90.),
+            ] {
+                gp::GdipAddPathArc(path, ax, ay, c, c, start, 90.);
+            }
+            gp::GdipClosePathFigure(path);
+            gp::GdipDrawPath(g, pen, path);
+        }
+        if !pen.is_null() {
+            gp::GdipDeletePen(pen);
+        }
+        if !path.is_null() {
+            gp::GdipDeletePath(path);
+        }
+        gp::GdipDeleteGraphics(g);
+    }
     // Only migrated screens receive a native brush. Legacy paths continue to
     // use a valid memory DC, including player overlays and bitmap artwork.
     pub fn native() -> Self {
@@ -453,6 +541,7 @@ pub struct Image(
     Option<Logo>,
     std::cell::Cell<std::time::Instant>,
     std::cell::Cell<u64>,
+    std::cell::Cell<Option<u32>>,
 );
 /// A new texture name for each picture, so a rescaled one is uploaded again.
 fn picture_id() -> u64 {
@@ -527,6 +616,7 @@ impl Image {
                         Some(Logo(img, stream)),
                         std::cell::Cell::new(std::time::Instant::now()),
                         picture_id().into(),
+                        Default::default(),
                     ));
                 }
                 gp::GdipCreateHBITMAPFromBitmap(img as _, &mut bitmap, 0xff171924);
@@ -545,6 +635,7 @@ impl Image {
                 None,
                 std::cell::Cell::new(std::time::Instant::now()),
                 picture_id().into(),
+                Default::default(),
             ))
         }
     }
@@ -567,6 +658,32 @@ impl Image {
         SelectObject(m, prev);
         DeleteDC(m);
         c
+    }
+    /// How bright the lit parts of the left three quarters are, from 0 to 255.
+    /// A few bright specks don't count. Text there needs a darker backdrop.
+    pub unsafe fn glare(&self) -> u32 {
+        if let Some(known) = self.7.get() {
+            return known;
+        }
+        let m = CreateCompatibleDC(null_mut());
+        let prev = SelectObject(m, self.0);
+        let mut light = Vec::with_capacity(144);
+        for i in 0..12 {
+            for j in 0..12 {
+                let c = rgb(GetPixel(
+                    m,
+                    self.1 * 3 * (2 * i + 1) / 96,
+                    self.2 * (2 * j + 1) / 24,
+                ));
+                light.push(brightness(c));
+            }
+        }
+        SelectObject(m, prev);
+        DeleteDC(m);
+        light.sort_unstable();
+        let glare = light[136];
+        self.7.set(Some(glare));
+        glare
     }
     /// Scale to the drawn size ahead of the first paint, off the interface thread.
     pub unsafe fn prepare(&self, size: (i32, i32, bool)) {
@@ -615,6 +732,13 @@ impl Image {
             let fade = b * 3 / 4;
             Brush(d).wash([0, b - fade, a, fade], 0x00050911, 0xff050911, true);
             Brush(d).wash([0, b - b / 2, a, b / 2], 0x00050911, 0xf0050911, true);
+            // The title sits above the dense part of the fade.
+            let extra = veil(self.glare(), 105, 28, 0x050911) << 24 | 0x050911;
+            if extra >> 24 > 0 {
+                let top = b * 38 / 100;
+                Brush(d).wash([0, b / 8, a, top - b / 8], 0x00050911, extra, true);
+                Brush(d).wash([0, top, a, b - top], extra, extra, true);
+            }
         }
         SelectObject(source, old);
         DeleteDC(source);
@@ -868,6 +992,7 @@ impl Image {
             None,
             std::cell::Cell::new(std::time::Instant::now()),
             picture_id().into(),
+            Default::default(),
         )
     }
 }

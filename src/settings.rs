@@ -215,7 +215,7 @@ impl Ui {
                     | if on {
                         accent()
                     } else {
-                        style::mix(surface(), FG, 24)
+                        style::mix(surface(), FG, 40)
                     },
                 sh,
             );
@@ -1024,7 +1024,7 @@ impl Ui {
         self.settings_heading(d, x, y, w, title, description);
         style::matte(d, [x, y + 96, w, 190], style::CARD_CORNER, false);
         d.label([x + 18, y + 106, w - 36, 27], hint, 14, DIM, false, false);
-        d.panel([x + 18, y + 140, w - 36, 48], border(), 12);
+        d.panel([x + 18, y + 140, w - 36, 48], TRACK, 12);
         d.panel([x + 19, y + 141, w - 38, 46], PANEL, 10);
         MoveWindow(self.edits[0], x + 30, y + 152, w - 60, 24, 1);
         if IsWindowVisible(self.edits[0]) == 0 {

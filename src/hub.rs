@@ -765,7 +765,7 @@ impl Ui {
                     } else {
                         ((card - 18) as f64 * (done as f64 / dur as f64).min(1.)) as i32
                     };
-                    d.panel([xx + 9, r[1] + h - 10, card - 18, 4], PANEL, 4);
+                    d.panel([xx + 9, r[1] + h - 10, card - 18, 4], TRACK, 4);
                     d.panel([xx + 9, r[1] + h - 10, n, 4], accent(), 4);
                 }
             }

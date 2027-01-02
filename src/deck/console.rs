@@ -645,7 +645,7 @@ impl Deck {
 unsafe fn rail(d: &Brush, x: i32, y: i32, w: i32, p: f64, hot: bool) {
     let h = if hot { 7 } else { 5 };
     let fill = (p * w as f64).round() as i32;
-    d.panel([x, y - h / 2, w, h], 0x343d4e, h);
+    d.panel([x, y - h / 2, w, h], TRACK, h);
     if fill > 0 {
         d.panel([x, y - h / 2, fill, h], accent(), h);
     }
